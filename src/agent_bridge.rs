@@ -14,7 +14,10 @@ use hbb_common::{
     base64::{engine::general_purpose::STANDARD, Engine as _},
     config::LocalConfig,
     log,
-    message_proto::{terminal_response, ControlKey, KeyEvent, KeyboardMode, TerminalResponse},
+    message_proto::{
+        terminal_response, ControlKey, FileEntry, FileType, KeyEvent, KeyboardMode,
+        ReadEmptyDirsResponse, TerminalResponse,
+    },
     rendezvous_proto::ConnType,
 };
 use serde_json::{json, Map, Value};
@@ -23,8 +26,12 @@ use std::{
     collections::{HashMap, HashSet},
     io::{self, BufRead, BufReader, Read, Write},
     net::{TcpListener, TcpStream},
+    path::{Path, PathBuf},
     str::FromStr,
-    sync::{Mutex, Once, OnceLock},
+    sync::{
+        atomic::{AtomicI32, AtomicU64, Ordering},
+        Mutex, Once, OnceLock,
+    },
     time::{Duration, Instant, SystemTime, UNIX_EPOCH},
 };
 
@@ -38,6 +45,11 @@ const MCP_PROTOCOL_VERSION: &str = "2025-11-25";
 const SESSION_OPEN_TIMEOUT: Duration = Duration::from_secs(12);
 const SESSION_READY_TIMEOUT: Duration = Duration::from_secs(12);
 const FRAME_WAIT_TIMEOUT: Duration = Duration::from_secs(3);
+const FILE_DIR_WAIT_TIMEOUT: Duration = Duration::from_secs(15);
+const FILE_EMPTY_DIRS_WAIT_TIMEOUT: Duration = Duration::from_secs(5);
+const FILE_CREATE_DIR_WAIT_TIMEOUT: Duration = Duration::from_secs(15);
+const FILE_TRANSFER_DEFAULT_TIMEOUT_SECS: u32 = 300;
+const FILE_TRANSFER_MAX_TIMEOUT_SECS: u32 = 3600;
 
 static START_MCP_SERVER: Once = Once::new();
 static DESKTOP_SESSION_REGISTRY: OnceLock<Mutex<HashMap<String, DesktopSessionHandle>>> =
@@ -45,6 +57,13 @@ static DESKTOP_SESSION_REGISTRY: OnceLock<Mutex<HashMap<String, DesktopSessionHa
 static FRAME_CACHE: OnceLock<Mutex<HashMap<(SessionID, usize), CachedFrame>>> = OnceLock::new();
 static LOCKED_REMOTE_INPUT_PEERS: OnceLock<Mutex<HashSet<String>>> = OnceLock::new();
 static TERMINAL_CACHE: OnceLock<Mutex<HashMap<(SessionID, i32), String>>> = OnceLock::new();
+static FILE_JOB_ID_COUNTER: AtomicI32 = AtomicI32::new(100_000_000);
+static FILE_EVENT_SEQ: AtomicU64 = AtomicU64::new(1);
+static FILE_DIR_CACHE: OnceLock<Mutex<HashMap<SessionID, CachedRemoteDir>>> = OnceLock::new();
+static FILE_EMPTY_DIRS_CACHE: OnceLock<Mutex<HashMap<SessionID, CachedEmptyDirs>>> =
+    OnceLock::new();
+static FILE_TRANSFER_JOBS: OnceLock<Mutex<HashMap<(SessionID, i32), FileTransferJobState>>> =
+    OnceLock::new();
 
 thread_local! {
     static AGENT_INPUT_BYPASS: Cell<u32> = const { Cell::new(0) };
@@ -264,7 +283,7 @@ fn tools_list() -> Value {
             ),
             tool_def(
                 "input_password",
-                "Provide the RustDesk connection password for a pending desktop session.",
+                "Provide the RustDesk connection password for a pending desktop, terminal, or file transfer session.",
                 json!({
                     "type": "object",
                     "properties": {
@@ -345,6 +364,105 @@ fn tools_list() -> Value {
                         }
                     },
                     "required": ["session", "keys"],
+                    "additionalProperties": false
+                })
+            ),
+            tool_def(
+                "open_file_transfer_session",
+                "Open a RustDesk file transfer session for a remote peer.",
+                json!({
+                    "type": "object",
+                    "properties": { "id": { "type": "string" } },
+                    "required": ["id"],
+                    "additionalProperties": false
+                })
+            ),
+            tool_def(
+                "list_remote_dir",
+                "List entries in a remote directory on an open RustDesk file transfer session. Omit path or pass an empty string to list the remote home directory.",
+                json!({
+                    "type": "object",
+                    "properties": {
+                        "session": { "type": "string" },
+                        "path": { "type": "string" },
+                        "includeHidden": { "type": "boolean" }
+                    },
+                    "required": ["session"],
+                    "additionalProperties": false
+                })
+            ),
+            tool_def(
+                "create_remote_dir",
+                "Create a directory on the remote peer using an open RustDesk file transfer session.",
+                json!({
+                    "type": "object",
+                    "properties": {
+                        "session": { "type": "string" },
+                        "path": { "type": "string" }
+                    },
+                    "required": ["session", "path"],
+                    "additionalProperties": false
+                })
+            ),
+            tool_def(
+                "upload_path",
+                "Upload a local file or directory (recursively, including empty subdirectories) to the remote peer over an open RustDesk file transfer session.",
+                json!({
+                    "type": "object",
+                    "properties": {
+                        "session": { "type": "string" },
+                        "localPath": { "type": "string" },
+                        "remotePath": { "type": "string" },
+                        "includeHidden": { "type": "boolean" },
+                        "overwrite": { "type": "string", "enum": ["overwrite", "skip"] },
+                        "wait": { "type": "boolean" },
+                        "timeoutSeconds": { "type": "integer", "minimum": 1, "maximum": 3600 }
+                    },
+                    "required": ["session", "localPath", "remotePath"],
+                    "additionalProperties": false
+                })
+            ),
+            tool_def(
+                "download_path",
+                "Download a remote file or directory (recursively, including empty subdirectories) to the local machine over an open RustDesk file transfer session.",
+                json!({
+                    "type": "object",
+                    "properties": {
+                        "session": { "type": "string" },
+                        "remotePath": { "type": "string" },
+                        "localPath": { "type": "string" },
+                        "includeHidden": { "type": "boolean" },
+                        "overwrite": { "type": "string", "enum": ["overwrite", "skip"] },
+                        "wait": { "type": "boolean" },
+                        "timeoutSeconds": { "type": "integer", "minimum": 1, "maximum": 3600 }
+                    },
+                    "required": ["session", "remotePath", "localPath"],
+                    "additionalProperties": false
+                })
+            ),
+            tool_def(
+                "get_file_transfer_status",
+                "Query the status and progress of an MCP-initiated file or folder transfer job.",
+                json!({
+                    "type": "object",
+                    "properties": {
+                        "session": { "type": "string" },
+                        "jobId": { "type": "integer" }
+                    },
+                    "required": ["session", "jobId"],
+                    "additionalProperties": false
+                })
+            ),
+            tool_def(
+                "cancel_file_transfer",
+                "Cancel an in-progress MCP-initiated file or folder transfer job.",
+                json!({
+                    "type": "object",
+                    "properties": {
+                        "session": { "type": "string" },
+                        "jobId": { "type": "integer" }
+                    },
+                    "required": ["session", "jobId"],
                     "additionalProperties": false
                 })
             )
@@ -430,6 +548,48 @@ fn handle_tool_call(params: Option<&Value>) -> Result<Value, ProtocolError> {
                 &keys,
             ))
         }
+        "open_file_transfer_session" => {
+            tool_payload_result(open_file_transfer_session(required_str(args, "id")?))
+        }
+        "list_remote_dir" => tool_payload_result(list_remote_dir(
+            required_str(args, "session")?,
+            optional_str(args, "path")?.unwrap_or(""),
+            optional_bool(args, "includeHidden")?.unwrap_or(true),
+        )),
+        "create_remote_dir" => tool_payload_result(create_remote_dir(
+            required_str(args, "session")?,
+            required_str(args, "path")?,
+        )),
+        "upload_path" => tool_payload_result(upload_path(
+            required_str(args, "session")?,
+            required_str(args, "localPath")?,
+            required_str(args, "remotePath")?,
+            optional_bool(args, "includeHidden")?.unwrap_or(true),
+            parse_overwrite_policy(optional_str(args, "overwrite")?)?,
+            optional_bool(args, "wait")?.unwrap_or(true),
+            optional_u32(args, "timeoutSeconds")?
+                .unwrap_or(FILE_TRANSFER_DEFAULT_TIMEOUT_SECS)
+                .clamp(1, FILE_TRANSFER_MAX_TIMEOUT_SECS),
+        )),
+        "download_path" => tool_payload_result(download_path(
+            required_str(args, "session")?,
+            required_str(args, "remotePath")?,
+            required_str(args, "localPath")?,
+            optional_bool(args, "includeHidden")?.unwrap_or(true),
+            parse_overwrite_policy(optional_str(args, "overwrite")?)?,
+            optional_bool(args, "wait")?.unwrap_or(true),
+            optional_u32(args, "timeoutSeconds")?
+                .unwrap_or(FILE_TRANSFER_DEFAULT_TIMEOUT_SECS)
+                .clamp(1, FILE_TRANSFER_MAX_TIMEOUT_SECS),
+        )),
+        "get_file_transfer_status" => tool_payload_result(get_file_transfer_status(
+            required_str(args, "session")?,
+            required_i32(args, "jobId")?,
+        )),
+        "cancel_file_transfer" => tool_payload_result(cancel_file_transfer(
+            required_str(args, "session")?,
+            required_i32(args, "jobId")?,
+        )),
         _ => {
             return Err(ProtocolError::new(
                 -32601,
@@ -1095,6 +1255,7 @@ fn resolve_actual_session_any(session_handle: &str) -> Result<SessionID, String>
     match state.conn_type {
         ConnType::DEFAULT_CONN => resolve_actual_session_id(session_handle),
         ConnType::TERMINAL => resolve_actual_terminal_session_id(session_handle),
+        ConnType::FILE_TRANSFER => resolve_actual_file_transfer_session_id(session_handle),
         _ => Err(format!("unsupported MCP session type for '{session_handle}'")),
     }
 }
@@ -1166,11 +1327,16 @@ fn wait_for_terminal_session(
 fn wait_for_session_ready(session_id: SessionID, timeout: Duration) -> bool {
     let deadline = Instant::now() + timeout;
     while Instant::now() < deadline {
-        if session_snapshot(session_id)
-            .map(|snapshot| snapshot.width > 0 && snapshot.height > 0)
-            .unwrap_or(false)
-        {
-            return true;
+        if let Some(snapshot) = session_snapshot(session_id) {
+            let ready = match snapshot.conn_type {
+                ConnType::DEFAULT_CONN => snapshot.width > 0 && snapshot.height > 0,
+                ConnType::FILE_TRANSFER => snapshot.peer_ready || has_cached_remote_dir(session_id),
+                ConnType::TERMINAL => snapshot.peer_ready,
+                _ => snapshot.peer_ready || (snapshot.width > 0 && snapshot.height > 0),
+            };
+            if ready {
+                return true;
+            }
         }
         std::thread::sleep(Duration::from_millis(200));
     }
@@ -1960,6 +2126,1220 @@ impl ProtocolError {
         Self {
             code,
             message: message.into(),
+        }
+    }
+}
+
+fn optional_str<'a>(
+    args: &'a Map<String, Value>,
+    key: &str,
+) -> Result<Option<&'a str>, ProtocolError> {
+    let Some(value) = args.get(key) else {
+        return Ok(None);
+    };
+    let text = value
+        .as_str()
+        .ok_or_else(|| ProtocolError::new(-32602, format!("'{key}' must be a string")))?;
+    Ok(Some(text))
+}
+
+fn optional_bool(args: &Map<String, Value>, key: &str) -> Result<Option<bool>, ProtocolError> {
+    let Some(value) = args.get(key) else {
+        return Ok(None);
+    };
+    let flag = value
+        .as_bool()
+        .ok_or_else(|| ProtocolError::new(-32602, format!("'{key}' must be a boolean")))?;
+    Ok(Some(flag))
+}
+
+fn parse_overwrite_policy(value: Option<&str>) -> Result<bool, ProtocolError> {
+    match value
+        .unwrap_or("overwrite")
+        .trim()
+        .to_ascii_lowercase()
+        .as_str()
+    {
+        "" | "overwrite" => Ok(true),
+        "skip" => Ok(false),
+        other => Err(ProtocolError::new(
+            -32602,
+            format!("unsupported overwrite policy '{other}', expected 'overwrite' or 'skip'"),
+        )),
+    }
+}
+
+fn next_mcp_file_job_id() -> i32 {
+    FILE_JOB_ID_COUNTER.fetch_add(1, Ordering::Relaxed)
+}
+
+fn next_file_event_seq() -> u64 {
+    FILE_EVENT_SEQ.fetch_add(1, Ordering::Relaxed)
+}
+
+#[derive(Debug, Clone)]
+struct CachedRemoteEntry {
+    name: String,
+    entry_type: String,
+    size: u64,
+    modified_time: u64,
+}
+
+#[derive(Debug, Clone)]
+struct CachedRemoteDir {
+    seq: u64,
+    path: String,
+    entries: Vec<CachedRemoteEntry>,
+}
+
+#[derive(Debug, Clone)]
+struct CachedEmptyDirs {
+    seq: u64,
+    root_path: String,
+    empty_dirs: Vec<String>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum FileTransferDirection {
+    Upload,
+    Download,
+    CreateDir,
+}
+
+impl FileTransferDirection {
+    fn as_str(self) -> &'static str {
+        match self {
+            Self::Upload => "upload",
+            Self::Download => "download",
+            Self::CreateDir => "create_dir",
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum FileTransferStatus {
+    Running,
+    Done,
+    Error,
+    Cancelled,
+}
+
+impl FileTransferStatus {
+    fn as_str(self) -> &'static str {
+        match self {
+            Self::Running => "running",
+            Self::Done => "done",
+            Self::Error => "error",
+            Self::Cancelled => "cancelled",
+        }
+    }
+}
+
+#[derive(Debug, Clone)]
+struct FileTransferJobState {
+    job_id: i32,
+    direction: FileTransferDirection,
+    local_path: String,
+    remote_path: String,
+    is_dir: bool,
+    overwrite_existing: bool,
+    status: FileTransferStatus,
+    total_files: usize,
+    total_size: u64,
+    finished_size: u64,
+    current_file_num: i32,
+    speed: f64,
+    error: Option<String>,
+}
+
+fn file_transfer_snapshots(peer_id: &str) -> Vec<AgentBridgeSessionSnapshot> {
+    flutter::agent_bridge_list_sessions()
+        .into_iter()
+        .filter(|snapshot| {
+            snapshot.peer_id == peer_id && snapshot.conn_type == ConnType::FILE_TRANSFER
+        })
+        .collect()
+}
+
+fn file_transfer_session_ids(peer_id: &str) -> HashSet<SessionID> {
+    file_transfer_snapshots(peer_id)
+        .into_iter()
+        .map(|snapshot| snapshot.session_id)
+        .collect()
+}
+
+fn latest_file_transfer_session(peer_id: &str) -> Option<AgentBridgeSessionSnapshot> {
+    file_transfer_snapshots(peer_id)
+        .into_iter()
+        .max_by_key(|snapshot| snapshot.session_id)
+}
+
+fn wait_for_file_transfer_session(
+    peer_id: &str,
+    before: &HashSet<SessionID>,
+    timeout: Duration,
+) -> Option<AgentBridgeSessionSnapshot> {
+    let deadline = Instant::now() + timeout;
+    while Instant::now() < deadline {
+        if let Some(snapshot) = file_transfer_snapshots(peer_id)
+            .into_iter()
+            .find(|snapshot| !before.contains(&snapshot.session_id))
+        {
+            return Some(snapshot);
+        }
+        std::thread::sleep(Duration::from_millis(200));
+    }
+    None
+}
+
+fn resolve_actual_file_transfer_session_id(session_handle: &str) -> Result<SessionID, String> {
+    if let Ok(session_id) = SessionID::from_str(session_handle) {
+        if let Some(session) = flutter::sessions::get_session_by_session_id(&session_id) {
+            if session.lc.read().unwrap().conn_type == ConnType::FILE_TRANSFER {
+                return Ok(session_id);
+            }
+        }
+    }
+
+    let state = desktop_session_registry()
+        .lock()
+        .unwrap()
+        .get(session_handle)
+        .cloned()
+        .ok_or_else(|| format!("unknown file transfer session '{session_handle}'"))?;
+
+    if let Some(snapshot) = latest_file_transfer_session(&state.peer_id) {
+        desktop_session_registry()
+            .lock()
+            .unwrap()
+            .entry(session_handle.to_string())
+            .and_modify(|entry| entry.last_actual_session = Some(snapshot.session_id));
+        return Ok(snapshot.session_id);
+    }
+
+    if let Some(session_id) = state.last_actual_session {
+        if let Some(session) = flutter::sessions::get_session_by_session_id(&session_id) {
+            if session.lc.read().unwrap().conn_type == ConnType::FILE_TRANSFER {
+                return Ok(session_id);
+            }
+        }
+    }
+
+    Err(format!(
+        "file transfer session '{}' for peer '{}' is not ready",
+        session_handle, state.peer_id
+    ))
+}
+
+fn open_file_transfer_session(peer_id: &str) -> Result<Value, String> {
+    ensure_mcp_enabled()?;
+    clear_local_input_lock_for_peer(peer_id);
+
+    if let Some(snapshot) = latest_file_transfer_session(peer_id) {
+        let session_handle =
+            new_session_handle(peer_id, ConnType::FILE_TRANSFER, Some(snapshot.session_id));
+        let connected = snapshot.peer_ready || has_cached_remote_dir(snapshot.session_id);
+        let needs_password = if connected {
+            false
+        } else {
+            flutter_ffi::session_get_remember(snapshot.session_id)
+                .map(|remember| !remember)
+                .unwrap_or(true)
+        };
+        let home_dir = cached_remote_dir(snapshot.session_id).map(|dir| dir.path);
+        return Ok(json!({
+            "success": true,
+            "session": session_handle,
+            "actualSession": snapshot.session_id.to_string(),
+            "peerId": peer_id,
+            "connected": connected,
+            "needsPassword": needs_password,
+            "remotePlatform": snapshot.peer_platform,
+            "homeDir": home_dir
+        }));
+    }
+
+    let before = file_transfer_session_ids(peer_id);
+    crate::run_me(vec!["--file-transfer", peer_id]).map_err(|error| {
+        format!("failed to launch the RustDesk file transfer connection for '{peer_id}': {error}")
+    })?;
+
+    let snapshot = wait_for_file_transfer_session(peer_id, &before, SESSION_OPEN_TIMEOUT)
+        .or_else(|| latest_file_transfer_session(peer_id))
+        .ok_or_else(|| {
+            format!("RustDesk did not open a file transfer session for '{peer_id}'")
+        })?;
+    let session_handle =
+        new_session_handle(peer_id, ConnType::FILE_TRANSFER, Some(snapshot.session_id));
+
+    let connected = snapshot.peer_ready || has_cached_remote_dir(snapshot.session_id);
+    let needs_password = if connected {
+        false
+    } else {
+        flutter_ffi::session_get_remember(snapshot.session_id)
+            .map(|remember| !remember)
+            .unwrap_or(true)
+    };
+    let home_dir = cached_remote_dir(snapshot.session_id).map(|dir| dir.path);
+
+    Ok(json!({
+        "success": true,
+        "session": session_handle,
+        "actualSession": snapshot.session_id.to_string(),
+        "peerId": peer_id,
+        "connected": connected,
+        "needsPassword": needs_password,
+        "remotePlatform": snapshot.peer_platform,
+        "homeDir": home_dir
+    }))
+}
+
+fn list_remote_dir(
+    session_handle: &str,
+    path: &str,
+    include_hidden: bool,
+) -> Result<Value, String> {
+    ensure_mcp_enabled()?;
+    let session_id = resolve_actual_file_transfer_session_id(session_handle)?;
+    let before_seq = cached_remote_dir(session_id)
+        .map(|dir| dir.seq)
+        .unwrap_or(0);
+    flutter_ffi::session_read_remote_dir(session_id, path.to_string(), include_hidden);
+
+    let dir = wait_for_remote_dir(session_id, before_seq, FILE_DIR_WAIT_TIMEOUT).ok_or_else(
+        || {
+            format!(
+                "timed out waiting for remote directory listing for '{}' on session '{}'",
+                path, session_handle
+            )
+        },
+    )?;
+
+    let entries = dir
+        .entries
+        .into_iter()
+        .map(|entry| {
+            json!({
+                "name": entry.name,
+                "type": entry.entry_type,
+                "size": entry.size,
+                "modifiedTime": entry.modified_time
+            })
+        })
+        .collect::<Vec<_>>();
+
+    Ok(json!({
+        "success": true,
+        "session": session_handle,
+        "actualSession": session_id.to_string(),
+        "path": dir.path,
+        "count": entries.len(),
+        "entries": entries
+    }))
+}
+
+fn create_remote_dir(session_handle: &str, path: &str) -> Result<Value, String> {
+    ensure_mcp_enabled()?;
+    if path.trim().is_empty() {
+        return Err("remote directory path must not be empty".to_string());
+    }
+    let session_id = resolve_actual_file_transfer_session_id(session_handle)?;
+    let job_id = create_remote_dir_sync(session_id, path, FILE_CREATE_DIR_WAIT_TIMEOUT)?;
+    Ok(json!({
+        "success": true,
+        "session": session_handle,
+        "actualSession": session_id.to_string(),
+        "jobId": job_id,
+        "path": path
+    }))
+}
+
+fn create_remote_dir_sync(
+    session_id: SessionID,
+    remote_path: &str,
+    timeout: Duration,
+) -> Result<i32, String> {
+    let job_id = next_mcp_file_job_id();
+    register_file_transfer_job(
+        session_id,
+        FileTransferJobState {
+            job_id,
+            direction: FileTransferDirection::CreateDir,
+            local_path: String::new(),
+            remote_path: remote_path.to_string(),
+            is_dir: true,
+            overwrite_existing: true,
+            status: FileTransferStatus::Running,
+            total_files: 0,
+            total_size: 0,
+            finished_size: 0,
+            current_file_num: 0,
+            speed: 0.0,
+            error: None,
+        },
+    );
+    flutter_ffi::session_create_dir(session_id, job_id, remote_path.to_string(), true);
+
+    let state = wait_for_file_job(session_id, job_id, timeout).ok_or_else(|| {
+        format!("timed out creating remote directory '{remote_path}' (job {job_id})")
+    })?;
+    match state.status {
+        FileTransferStatus::Done => Ok(job_id),
+        FileTransferStatus::Error => Err(state.error.unwrap_or_else(|| {
+            format!("failed to create remote directory '{remote_path}'")
+        })),
+        FileTransferStatus::Cancelled => {
+            Err(format!("creating remote directory '{remote_path}' was cancelled"))
+        }
+        FileTransferStatus::Running => Err(format!(
+            "timed out creating remote directory '{remote_path}' (job {job_id})"
+        )),
+    }
+}
+
+fn upload_path(
+    session_handle: &str,
+    local_path: &str,
+    remote_path: &str,
+    include_hidden: bool,
+    overwrite_existing: bool,
+    wait: bool,
+    timeout_seconds: u32,
+) -> Result<Value, String> {
+    ensure_mcp_enabled()?;
+    if local_path.trim().is_empty() || remote_path.trim().is_empty() {
+        return Err("localPath and remotePath must not be empty".to_string());
+    }
+    let session_id = resolve_actual_file_transfer_session_id(session_handle)?;
+    let local = Path::new(local_path);
+    let metadata = std::fs::metadata(local)
+        .map_err(|error| format!("cannot access local path '{local_path}': {error}"))?;
+    let is_dir = metadata.is_dir();
+
+    let remote_platform = flutter_ffi::session_get_platform(session_id, true);
+    let remote_is_windows = remote_platform.eq_ignore_ascii_case("Windows")
+        || looks_like_windows_path(remote_path);
+
+    let dir_scan = if is_dir {
+        Some(scan_local_dir_tree(local, include_hidden)?)
+    } else {
+        None
+    };
+
+    if let Some(scan) = &dir_scan {
+        if !scan.has_files {
+            let mut created_dirs = Vec::new();
+            let targets = if scan.empty_rel_dirs.is_empty() {
+                vec![remote_path.to_string()]
+            } else {
+                scan.empty_rel_dirs
+                    .iter()
+                    .map(|rel| join_remote_path(remote_path, rel, remote_is_windows))
+                    .collect::<Vec<_>>()
+            };
+            for dir_target in targets {
+                create_remote_dir_sync(session_id, &dir_target, FILE_CREATE_DIR_WAIT_TIMEOUT)?;
+                created_dirs.push(dir_target);
+            }
+            return Ok(json!({
+                "success": true,
+                "session": session_handle,
+                "actualSession": session_id.to_string(),
+                "jobId": 0,
+                "status": "done",
+                "direction": "upload",
+                "isDir": true,
+                "localPath": local_path,
+                "remotePath": remote_path,
+                "totalFiles": 0,
+                "totalSize": 0,
+                "finishedSize": 0,
+                "emptyDirsCreated": created_dirs
+            }));
+        }
+    }
+
+    let job_id = next_mcp_file_job_id();
+    register_file_transfer_job(
+        session_id,
+        FileTransferJobState {
+            job_id,
+            direction: FileTransferDirection::Upload,
+            local_path: local_path.to_string(),
+            remote_path: remote_path.to_string(),
+            is_dir,
+            overwrite_existing,
+            status: FileTransferStatus::Running,
+            total_files: if is_dir { 0 } else { 1 },
+            total_size: if is_dir { 0 } else { metadata.len() },
+            finished_size: 0,
+            current_file_num: 0,
+            speed: 0.0,
+            error: None,
+        },
+    );
+
+    flutter_ffi::session_send_files(
+        session_id,
+        job_id,
+        local_path.to_string(),
+        remote_path.to_string(),
+        0,
+        include_hidden,
+        false,
+        is_dir,
+    );
+
+    let empty_dir_targets = dir_scan
+        .as_ref()
+        .map(|scan| {
+            scan.empty_rel_dirs
+                .iter()
+                .filter(|rel| !rel.is_empty())
+                .map(|rel| join_remote_path(remote_path, rel, remote_is_windows))
+                .collect::<Vec<_>>()
+        })
+        .unwrap_or_default();
+
+    if !wait {
+        for dir_target in &empty_dir_targets {
+            let dir_job_id = next_mcp_file_job_id();
+            flutter_ffi::session_create_dir(session_id, dir_job_id, dir_target.clone(), true);
+        }
+        let state = get_file_job_state(session_id, job_id);
+        return Ok(file_job_json(
+            session_handle,
+            session_id,
+            job_id,
+            state.as_ref(),
+            empty_dir_targets,
+        ));
+    }
+
+    let timeout = Duration::from_secs(timeout_seconds as u64);
+    let state = wait_for_file_job(session_id, job_id, timeout).ok_or_else(|| {
+        format!(
+            "timed out waiting for upload job {job_id} ('{local_path}' -> '{remote_path}') after {timeout_seconds}s"
+        )
+    })?;
+
+    if state.status == FileTransferStatus::Error {
+        return Err(state
+            .error
+            .unwrap_or_else(|| format!("upload job {job_id} failed")));
+    }
+    if state.status == FileTransferStatus::Cancelled {
+        return Err(format!("upload job {job_id} was cancelled"));
+    }
+
+    let mut created_empty_dirs = Vec::new();
+    for dir_target in empty_dir_targets {
+        if create_remote_dir_sync(session_id, &dir_target, FILE_CREATE_DIR_WAIT_TIMEOUT).is_ok() {
+            created_empty_dirs.push(dir_target);
+        }
+    }
+
+    Ok(file_job_json(
+        session_handle,
+        session_id,
+        job_id,
+        Some(&state),
+        created_empty_dirs,
+    ))
+}
+
+fn download_path(
+    session_handle: &str,
+    remote_path: &str,
+    local_path: &str,
+    include_hidden: bool,
+    overwrite_existing: bool,
+    wait: bool,
+    timeout_seconds: u32,
+) -> Result<Value, String> {
+    ensure_mcp_enabled()?;
+    if remote_path.trim().is_empty() || local_path.trim().is_empty() {
+        return Err("remotePath and localPath must not be empty".to_string());
+    }
+    let session_id = resolve_actual_file_transfer_session_id(session_handle)?;
+
+    let local = Path::new(local_path);
+    if let Some(parent) = local.parent() {
+        if !parent.as_os_str().is_empty() && !parent.exists() {
+            std::fs::create_dir_all(parent).map_err(|error| {
+                format!(
+                    "failed to create local parent directory '{}': {error}",
+                    parent.display()
+                )
+            })?;
+        }
+    }
+
+    let job_id = next_mcp_file_job_id();
+    register_file_transfer_job(
+        session_id,
+        FileTransferJobState {
+            job_id,
+            direction: FileTransferDirection::Download,
+            local_path: local_path.to_string(),
+            remote_path: remote_path.to_string(),
+            is_dir: false,
+            overwrite_existing,
+            status: FileTransferStatus::Running,
+            total_files: 0,
+            total_size: 0,
+            finished_size: 0,
+            current_file_num: 0,
+            speed: 0.0,
+            error: None,
+        },
+    );
+
+    flutter_ffi::session_send_files(
+        session_id,
+        job_id,
+        remote_path.to_string(),
+        local_path.to_string(),
+        0,
+        include_hidden,
+        true,
+        false,
+    );
+
+    if !wait {
+        let state = get_file_job_state(session_id, job_id);
+        return Ok(file_job_json(
+            session_handle,
+            session_id,
+            job_id,
+            state.as_ref(),
+            Vec::new(),
+        ));
+    }
+
+    let timeout = Duration::from_secs(timeout_seconds as u64);
+    let state = wait_for_file_job(session_id, job_id, timeout).ok_or_else(|| {
+        format!(
+            "timed out waiting for download job {job_id} ('{remote_path}' -> '{local_path}') after {timeout_seconds}s"
+        )
+    })?;
+
+    if state.status == FileTransferStatus::Error {
+        return Err(state
+            .error
+            .unwrap_or_else(|| format!("download job {job_id} failed")));
+    }
+    if state.status == FileTransferStatus::Cancelled {
+        return Err(format!("download job {job_id} was cancelled"));
+    }
+
+    let created_empty_dirs =
+        sync_downloaded_empty_dirs(session_id, remote_path, local, include_hidden);
+
+    Ok(file_job_json(
+        session_handle,
+        session_id,
+        job_id,
+        Some(&state),
+        created_empty_dirs,
+    ))
+}
+
+fn sync_downloaded_empty_dirs(
+    session_id: SessionID,
+    remote_path: &str,
+    local_root: &Path,
+    include_hidden: bool,
+) -> Vec<String> {
+    let before_seq = cached_empty_dirs(session_id)
+        .map(|entry| entry.seq)
+        .unwrap_or(0);
+    flutter_ffi::session_read_remote_empty_dirs_recursive_sync(
+        session_id,
+        remote_path.to_string(),
+        include_hidden,
+    );
+
+    let Some(res) = wait_for_empty_dirs(session_id, before_seq, FILE_EMPTY_DIRS_WAIT_TIMEOUT)
+    else {
+        return Vec::new();
+    };
+    let mut created = Vec::new();
+    let root_ref = if res.root_path.is_empty() {
+        remote_path
+    } else {
+        res.root_path.as_str()
+    };
+    for empty_dir in res.empty_dirs {
+        let Some(rel) = relative_remote_components(root_ref, &empty_dir) else {
+            continue;
+        };
+        let mut target = PathBuf::from(local_root);
+        for part in rel {
+            target.push(part);
+        }
+        if std::fs::create_dir_all(&target).is_ok() {
+            created.push(target.to_string_lossy().to_string());
+        }
+    }
+    created
+}
+
+fn get_file_transfer_status(session_handle: &str, job_id: i32) -> Result<Value, String> {
+    ensure_mcp_enabled()?;
+    let session_id = resolve_actual_file_transfer_session_id(session_handle)?;
+    let state = get_file_job_state(session_id, job_id).ok_or_else(|| {
+        format!("unknown file transfer job {job_id} on session '{session_handle}'")
+    })?;
+    Ok(file_job_json(
+        session_handle,
+        session_id,
+        job_id,
+        Some(&state),
+        Vec::new(),
+    ))
+}
+
+fn cancel_file_transfer(session_handle: &str, job_id: i32) -> Result<Value, String> {
+    ensure_mcp_enabled()?;
+    let session_id = resolve_actual_file_transfer_session_id(session_handle)?;
+    flutter_ffi::session_cancel_job(session_id, job_id);
+    if let Some(cache) = FILE_TRANSFER_JOBS.get() {
+        if let Ok(mut cache) = cache.lock() {
+            if let Some(job) = cache.get_mut(&(session_id, job_id)) {
+                job.status = FileTransferStatus::Cancelled;
+            }
+        }
+    }
+    let state = get_file_job_state(session_id, job_id);
+    Ok(file_job_json(
+        session_handle,
+        session_id,
+        job_id,
+        state.as_ref(),
+        Vec::new(),
+    ))
+}
+
+fn file_job_json(
+    session_handle: &str,
+    session_id: SessionID,
+    job_id: i32,
+    state: Option<&FileTransferJobState>,
+    empty_dirs_created: Vec<String>,
+) -> Value {
+    match state {
+        Some(job) => json!({
+            "success": job.status != FileTransferStatus::Error && job.status != FileTransferStatus::Cancelled,
+            "session": session_handle,
+            "actualSession": session_id.to_string(),
+            "jobId": job.job_id,
+            "status": job.status.as_str(),
+            "direction": job.direction.as_str(),
+            "isDir": job.is_dir,
+            "localPath": job.local_path,
+            "remotePath": job.remote_path,
+            "totalFiles": job.total_files,
+            "totalSize": job.total_size,
+            "finishedSize": job.finished_size,
+            "currentFileNum": job.current_file_num,
+            "speed": job.speed,
+            "emptyDirsCreated": empty_dirs_created,
+            "error": job.error
+        }),
+        None => json!({
+            "success": true,
+            "session": session_handle,
+            "actualSession": session_id.to_string(),
+            "jobId": job_id,
+            "status": "unknown",
+            "emptyDirsCreated": empty_dirs_created
+        }),
+    }
+}
+
+fn register_file_transfer_job(session_id: SessionID, state: FileTransferJobState) {
+    let cache = FILE_TRANSFER_JOBS.get_or_init(|| Mutex::new(HashMap::new()));
+    if let Ok(mut cache) = cache.lock() {
+        cache.insert((session_id, state.job_id), state);
+    }
+}
+
+fn get_file_job_state(session_id: SessionID, job_id: i32) -> Option<FileTransferJobState> {
+    FILE_TRANSFER_JOBS
+        .get()?
+        .lock()
+        .ok()?
+        .get(&(session_id, job_id))
+        .cloned()
+}
+
+fn wait_for_file_job(
+    session_id: SessionID,
+    job_id: i32,
+    timeout: Duration,
+) -> Option<FileTransferJobState> {
+    let deadline = Instant::now() + timeout;
+    while Instant::now() < deadline {
+        if let Some(state) = get_file_job_state(session_id, job_id) {
+            if state.status != FileTransferStatus::Running {
+                return Some(state);
+            }
+        }
+        std::thread::sleep(Duration::from_millis(150));
+    }
+    None
+}
+
+fn has_cached_remote_dir(session_id: SessionID) -> bool {
+    cached_remote_dir(session_id).is_some()
+}
+
+fn cached_remote_dir(session_id: SessionID) -> Option<CachedRemoteDir> {
+    FILE_DIR_CACHE
+        .get()?
+        .lock()
+        .ok()?
+        .get(&session_id)
+        .cloned()
+}
+
+fn wait_for_remote_dir(
+    session_id: SessionID,
+    before_seq: u64,
+    timeout: Duration,
+) -> Option<CachedRemoteDir> {
+    let deadline = Instant::now() + timeout;
+    while Instant::now() < deadline {
+        if let Some(dir) = cached_remote_dir(session_id) {
+            if dir.seq > before_seq {
+                return Some(dir);
+            }
+        }
+        std::thread::sleep(Duration::from_millis(120));
+    }
+    None
+}
+
+fn cached_empty_dirs(session_id: SessionID) -> Option<CachedEmptyDirs> {
+    FILE_EMPTY_DIRS_CACHE
+        .get()?
+        .lock()
+        .ok()?
+        .get(&session_id)
+        .cloned()
+}
+
+fn wait_for_empty_dirs(
+    session_id: SessionID,
+    before_seq: u64,
+    timeout: Duration,
+) -> Option<CachedEmptyDirs> {
+    let deadline = Instant::now() + timeout;
+    while Instant::now() < deadline {
+        if let Some(entry) = cached_empty_dirs(session_id) {
+            if entry.seq > before_seq {
+                return Some(entry);
+            }
+        }
+        std::thread::sleep(Duration::from_millis(120));
+    }
+    None
+}
+
+fn file_entry_type_name(entry_type: i32) -> &'static str {
+    if entry_type == FileType::Dir as i32 {
+        "dir"
+    } else if entry_type == FileType::DirLink as i32 {
+        "dirLink"
+    } else if entry_type == FileType::DirDrive as i32 {
+        "dirDrive"
+    } else if entry_type == FileType::File as i32 {
+        "file"
+    } else if entry_type == FileType::FileLink as i32 {
+        "fileLink"
+    } else {
+        "unknown"
+    }
+}
+
+pub fn record_file_folder_files(
+    session_ids: &[SessionID],
+    id: i32,
+    entries: &[FileEntry],
+    path: &str,
+    is_local: bool,
+    only_count: bool,
+) {
+    if session_ids.is_empty() {
+        return;
+    }
+
+    if id > 0 {
+        let total_files = entries.len();
+        let total_size = entries.iter().map(|entry| entry.size).sum::<u64>();
+        let is_multi_or_nested = total_files > 1
+            || entries
+                .iter()
+                .any(|entry| entry.name.contains('/') || entry.name.contains('\\'));
+        if let Some(cache) = FILE_TRANSFER_JOBS.get() {
+            if let Ok(mut cache) = cache.lock() {
+                for session_id in session_ids {
+                    if let Some(job) = cache.get_mut(&(*session_id, id)) {
+                        job.total_files = total_files;
+                        job.total_size = total_size;
+                        if is_multi_or_nested {
+                            job.is_dir = true;
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    if id == 0 && !is_local && !only_count {
+        let seq = next_file_event_seq();
+        let mapped = entries
+            .iter()
+            .map(|entry| CachedRemoteEntry {
+                name: entry.name.clone(),
+                entry_type: file_entry_type_name(entry.entry_type.value()).to_string(),
+                size: entry.size,
+                modified_time: entry.modified_time,
+            })
+            .collect::<Vec<_>>();
+        let cache = FILE_DIR_CACHE.get_or_init(|| Mutex::new(HashMap::new()));
+        if let Ok(mut cache) = cache.lock() {
+            for session_id in session_ids {
+                cache.insert(
+                    *session_id,
+                    CachedRemoteDir {
+                        seq,
+                        path: path.to_string(),
+                        entries: mapped.clone(),
+                    },
+                );
+            }
+        }
+    }
+}
+
+pub fn record_file_empty_dirs(session_ids: &[SessionID], res: &ReadEmptyDirsResponse) {
+    if session_ids.is_empty() {
+        return;
+    }
+    let seq = next_file_event_seq();
+    let empty_dirs = res
+        .empty_dirs
+        .iter()
+        .map(|fd| fd.path.clone())
+        .collect::<Vec<_>>();
+    let cache = FILE_EMPTY_DIRS_CACHE.get_or_init(|| Mutex::new(HashMap::new()));
+    if let Ok(mut cache) = cache.lock() {
+        for session_id in session_ids {
+            cache.insert(
+                *session_id,
+                CachedEmptyDirs {
+                    seq,
+                    root_path: res.path.clone(),
+                    empty_dirs: empty_dirs.clone(),
+                },
+            );
+        }
+    }
+}
+
+pub fn record_file_job_progress(
+    session_ids: &[SessionID],
+    id: i32,
+    file_num: i32,
+    speed: f64,
+    finished_size: f64,
+) {
+    if session_ids.is_empty() {
+        return;
+    }
+    let Some(cache) = FILE_TRANSFER_JOBS.get() else {
+        return;
+    };
+    let Ok(mut cache) = cache.lock() else {
+        return;
+    };
+    for session_id in session_ids {
+        if let Some(job) = cache.get_mut(&(*session_id, id)) {
+            job.current_file_num = file_num;
+            job.speed = speed;
+            if finished_size >= 0.0 {
+                job.finished_size = finished_size as u64;
+            }
+        }
+    }
+}
+
+pub fn record_file_job_done(session_ids: &[SessionID], id: i32, file_num: i32) {
+    if session_ids.is_empty() {
+        return;
+    }
+    let Some(cache) = FILE_TRANSFER_JOBS.get() else {
+        return;
+    };
+    let Ok(mut cache) = cache.lock() else {
+        return;
+    };
+    for session_id in session_ids {
+        if let Some(job) = cache.get_mut(&(*session_id, id)) {
+            if job.status == FileTransferStatus::Running {
+                job.status = FileTransferStatus::Done;
+                job.current_file_num = file_num;
+                if job.total_size > 0 && job.finished_size < job.total_size {
+                    job.finished_size = job.total_size;
+                }
+            }
+        }
+    }
+}
+
+pub fn record_file_job_error(session_ids: &[SessionID], id: i32, err: &str, file_num: i32) {
+    if session_ids.is_empty() {
+        return;
+    }
+    let Some(cache) = FILE_TRANSFER_JOBS.get() else {
+        return;
+    };
+    let Ok(mut cache) = cache.lock() else {
+        return;
+    };
+    for session_id in session_ids {
+        if let Some(job) = cache.get_mut(&(*session_id, id)) {
+            if job.status == FileTransferStatus::Running {
+                job.status = FileTransferStatus::Error;
+                job.current_file_num = file_num;
+                job.error = Some(err.to_string());
+            }
+        }
+    }
+}
+
+pub fn handle_file_override_confirm(
+    session_ids: &[SessionID],
+    id: i32,
+    file_num: i32,
+    is_upload: bool,
+) -> bool {
+    let Some(cache) = FILE_TRANSFER_JOBS.get() else {
+        return false;
+    };
+    let Ok(cache) = cache.lock() else {
+        return false;
+    };
+    for session_id in session_ids {
+        if let Some(job) = cache.get(&(*session_id, id)) {
+            let need_override = job.overwrite_existing;
+            let target_session = *session_id;
+            drop(cache);
+            flutter_ffi::session_set_confirm_override_file(
+                target_session,
+                id,
+                file_num,
+                need_override,
+                true,
+                is_upload,
+            );
+            return true;
+        }
+    }
+    false
+}
+
+#[derive(Debug, Default)]
+struct LocalDirScan {
+    has_files: bool,
+    empty_rel_dirs: Vec<Vec<String>>,
+}
+
+fn scan_local_dir_tree(root: &Path, include_hidden: bool) -> Result<LocalDirScan, String> {
+    let mut scan = LocalDirScan::default();
+    let mut rel = Vec::new();
+    scan_local_dir_recursive(root, include_hidden, &mut rel, &mut scan)?;
+    Ok(scan)
+}
+
+fn scan_local_dir_recursive(
+    dir: &Path,
+    include_hidden: bool,
+    rel: &mut Vec<String>,
+    scan: &mut LocalDirScan,
+) -> Result<bool, String> {
+    let read_dir = std::fs::read_dir(dir)
+        .map_err(|error| format!("failed to read local directory '{}': {error}", dir.display()))?;
+    let mut has_any_visible_child = false;
+    for entry_res in read_dir {
+        let entry = entry_res.map_err(|error| {
+            format!(
+                "failed to iterate local directory '{}': {error}",
+                dir.display()
+            )
+        })?;
+        let name = entry.file_name().to_string_lossy().to_string();
+        let meta = entry.metadata().map_err(|error| {
+            format!(
+                "failed to stat local entry '{}': {error}",
+                entry.path().display()
+            )
+        })?;
+        if !include_hidden && is_hidden_local_entry(&name, &meta) {
+            continue;
+        }
+        has_any_visible_child = true;
+        if meta.is_dir() {
+            rel.push(name);
+            let _ = scan_local_dir_recursive(&entry.path(), include_hidden, rel, scan)?;
+            rel.pop();
+        } else {
+            scan.has_files = true;
+        }
+    }
+    if !has_any_visible_child {
+        scan.empty_rel_dirs.push(rel.clone());
+    }
+    Ok(has_any_visible_child)
+}
+
+fn is_hidden_local_entry(name: &str, meta: &std::fs::Metadata) -> bool {
+    if name.starts_with('.') {
+        return true;
+    }
+    #[cfg(windows)]
+    {
+        use std::os::windows::fs::MetadataExt;
+        const FILE_ATTRIBUTE_HIDDEN: u32 = 0x2;
+        if (meta.file_attributes() & FILE_ATTRIBUTE_HIDDEN) != 0 {
+            return true;
+        }
+    }
+    #[cfg(not(windows))]
+    let _ = meta;
+    false
+}
+
+fn looks_like_windows_path(path: &str) -> bool {
+    let bytes = path.as_bytes();
+    (bytes.len() >= 2 && bytes[0].is_ascii_alphabetic() && bytes[1] == b':')
+        || path.contains('\\')
+}
+
+fn join_remote_path(base: &str, rel_components: &[String], is_windows: bool) -> String {
+    if rel_components.is_empty() {
+        return base.to_string();
+    }
+    let sep = if is_windows { '\\' } else { '/' };
+    let trimmed = if base == "/" || base == "\\" {
+        base
+    } else {
+        base.trim_end_matches(['/', '\\'])
+    };
+    let mut out = String::from(trimmed);
+    for comp in rel_components {
+        if comp.is_empty() || comp == "." || comp == ".." {
+            continue;
+        }
+        if !out.is_empty() && !out.ends_with('/') && !out.ends_with('\\') {
+            out.push(sep);
+        }
+        out.push_str(comp);
+    }
+    out
+}
+
+fn split_normalized_components(path: &str) -> Vec<&str> {
+    path.split(['/', '\\'])
+        .filter(|part| !part.is_empty() && *part != ".")
+        .collect()
+}
+
+fn relative_remote_components(root: &str, child: &str) -> Option<Vec<String>> {
+    let root_parts = split_normalized_components(root);
+    let child_parts = split_normalized_components(child);
+    if child_parts.len() < root_parts.len() {
+        return None;
+    }
+    let case_insensitive = looks_like_windows_path(root) || looks_like_windows_path(child);
+    for (r, c) in root_parts.iter().zip(child_parts.iter()) {
+        let eq = if case_insensitive {
+            r.eq_ignore_ascii_case(c)
+        } else {
+            r == c
+        };
+        if !eq {
+            return None;
+        }
+    }
+    let mut rel = Vec::with_capacity(child_parts.len() - root_parts.len());
+    for part in &child_parts[root_parts.len()..] {
+        if *part == ".." {
+            return None;
+        }
+        rel.push((*part).to_string());
+    }
+    Some(rel)
+}
+
+#[cfg(test)]
+mod file_transfer_tests {
+    use super::*;
+
+    #[test]
+    fn join_remote_path_handles_windows_and_unix() {
+        assert_eq!(
+            join_remote_path(
+                r"C:\Users\demo\out\",
+                &["a".to_string(), "b".to_string()],
+                true
+            ),
+            r"C:\Users\demo\out\a\b"
+        );
+        assert_eq!(
+            join_remote_path("/tmp/out/", &["a".to_string(), "b".to_string()], false),
+            "/tmp/out/a/b"
+        );
+        assert_eq!(join_remote_path("/tmp/out", &[], false), "/tmp/out");
+    }
+
+    #[test]
+    fn relative_remote_components_strips_root_safely() {
+        assert_eq!(
+            relative_remote_components(r"C:\Data\Proj", r"c:\data\proj\sub\empty"),
+            Some(vec!["sub".to_string(), "empty".to_string()])
+        );
+        assert_eq!(
+            relative_remote_components("/var/data", "/var/data/a/b"),
+            Some(vec!["a".to_string(), "b".to_string()])
+        );
+        assert_eq!(
+            relative_remote_components("/var/data", "/var/data/../etc"),
+            None
+        );
+    }
+
+    #[test]
+    fn tools_list_exposes_file_transfer_tools() {
+        let value = tools_list();
+        let names = value["tools"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter_map(|item| item["name"].as_str())
+            .collect::<Vec<_>>();
+        for expected in [
+            "open_file_transfer_session",
+            "list_remote_dir",
+            "create_remote_dir",
+            "upload_path",
+            "download_path",
+            "get_file_transfer_status",
+            "cancel_file_transfer",
+        ] {
+            assert!(names.contains(&expected), "missing MCP tool {expected}");
         }
     }
 }

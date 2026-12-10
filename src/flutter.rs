@@ -261,6 +261,8 @@ pub struct AgentBridgeSessionSnapshot {
     pub session_id: SessionID,
     pub peer_id: String,
     pub conn_type: ConnType,
+    pub peer_platform: String,
+    pub peer_ready: bool,
     pub display: usize,
     pub width: u32,
     pub height: u32,
@@ -799,6 +801,17 @@ impl InvokeUiSession for FlutterHandler {
     }
 
     fn job_error(&self, id: i32, err: String, file_num: i32) {
+        #[cfg(not(any(target_os = "android", target_os = "ios")))]
+        {
+            let session_ids = self
+                .session_handlers
+                .read()
+                .unwrap()
+                .keys()
+                .copied()
+                .collect::<Vec<_>>();
+            crate::agent_bridge::record_file_job_error(&session_ids, id, &err, file_num);
+        }
         self.push_event(
             "job_error",
             &[
@@ -811,6 +824,17 @@ impl InvokeUiSession for FlutterHandler {
     }
 
     fn job_done(&self, id: i32, file_num: i32) {
+        #[cfg(not(any(target_os = "android", target_os = "ios")))]
+        {
+            let session_ids = self
+                .session_handlers
+                .read()
+                .unwrap()
+                .keys()
+                .copied()
+                .collect::<Vec<_>>();
+            crate::agent_bridge::record_file_job_done(&session_ids, id, file_num);
+        }
         self.push_event(
             "job_done",
             &[("id", &id.to_string()), ("file_num", &file_num.to_string())],
@@ -833,6 +857,24 @@ impl InvokeUiSession for FlutterHandler {
         #[allow(unused_variables)] is_local: bool,
         only_count: bool,
     ) {
+        #[cfg(not(any(target_os = "android", target_os = "ios")))]
+        {
+            let session_ids = self
+                .session_handlers
+                .read()
+                .unwrap()
+                .keys()
+                .copied()
+                .collect::<Vec<_>>();
+            crate::agent_bridge::record_file_folder_files(
+                &session_ids,
+                id,
+                entries,
+                &path,
+                is_local,
+                only_count,
+            );
+        }
         // TODO opt
         if only_count {
             self.push_event(
@@ -853,6 +895,17 @@ impl InvokeUiSession for FlutterHandler {
     }
 
     fn update_empty_dirs(&self, res: ReadEmptyDirsResponse) {
+        #[cfg(not(any(target_os = "android", target_os = "ios")))]
+        {
+            let session_ids = self
+                .session_handlers
+                .read()
+                .unwrap()
+                .keys()
+                .copied()
+                .collect::<Vec<_>>();
+            crate::agent_bridge::record_file_empty_dirs(&session_ids, &res);
+        }
         self.push_event(
             "empty_dirs",
             &[
@@ -880,6 +933,24 @@ impl InvokeUiSession for FlutterHandler {
         is_upload: bool,
         is_identical: bool,
     ) {
+        #[cfg(not(any(target_os = "android", target_os = "ios")))]
+        {
+            let session_ids = self
+                .session_handlers
+                .read()
+                .unwrap()
+                .keys()
+                .copied()
+                .collect::<Vec<_>>();
+            if crate::agent_bridge::handle_file_override_confirm(
+                &session_ids,
+                id,
+                file_num,
+                is_upload,
+            ) {
+                return;
+            }
+        }
         self.push_event(
             "override_file_confirm",
             &[
@@ -894,6 +965,23 @@ impl InvokeUiSession for FlutterHandler {
     }
 
     fn job_progress(&self, id: i32, file_num: i32, speed: f64, finished_size: f64) {
+        #[cfg(not(any(target_os = "android", target_os = "ios")))]
+        {
+            let session_ids = self
+                .session_handlers
+                .read()
+                .unwrap()
+                .keys()
+                .copied()
+                .collect::<Vec<_>>();
+            crate::agent_bridge::record_file_job_progress(
+                &session_ids,
+                id,
+                file_num,
+                speed,
+                finished_size,
+            );
+        }
         self.push_event(
             "job_progress",
             &[
@@ -1807,10 +1895,15 @@ pub fn agent_bridge_list_sessions() -> Vec<AgentBridgeSessionSnapshot> {
             }
             let display = agent_bridge_display_for_handler(handler, &peer_info);
             let (width, height) = agent_bridge_display_size(&peer_info, display);
+            let peer_ready = !peer_info.platform.is_empty()
+                || !peer_info.hostname.is_empty()
+                || !peer_info.username.is_empty();
             snapshots.push(AgentBridgeSessionSnapshot {
                 session_id: *session_id,
                 peer_id: peer_id.clone(),
                 conn_type,
+                peer_platform: peer_info.platform.clone(),
+                peer_ready,
                 display,
                 width,
                 height,
