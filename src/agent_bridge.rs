@@ -283,7 +283,7 @@ fn tools_list() -> Value {
             ),
             tool_def(
                 "input_password",
-                "Provide the RustDesk connection password for a pending desktop, terminal, or file transfer session.",
+                "Provide the RustDesk connection password for a pending desktop, terminal, file transfer, or port forward session.",
                 json!({
                     "type": "object",
                     "properties": {
@@ -465,6 +465,56 @@ fn tools_list() -> Value {
                     "required": ["session", "jobId"],
                     "additionalProperties": false
                 })
+            ),
+            tool_def(
+                "open_port_forward_session",
+                "Open or reuse a RustDesk TCP tunnel (port forwarding) session for a remote peer.",
+                json!({
+                    "type": "object",
+                    "properties": { "id": { "type": "string" } },
+                    "required": ["id"],
+                    "additionalProperties": false
+                })
+            ),
+            tool_def(
+                "list_port_forwards",
+                "List configured TCP tunnel (port forwarding) rules on an open RustDesk port forward session.",
+                json!({
+                    "type": "object",
+                    "properties": {
+                        "session": { "type": "string" }
+                    },
+                    "required": ["session"],
+                    "additionalProperties": false
+                })
+            ),
+            tool_def(
+                "add_port_forward",
+                "Create a local-to-remote TCP tunnel (port forward) mapping 127.0.0.1:localPort to remoteHost:remotePort via the remote peer.",
+                json!({
+                    "type": "object",
+                    "properties": {
+                        "session": { "type": "string" },
+                        "localPort": { "type": "integer", "minimum": 1, "maximum": 65535 },
+                        "remoteHost": { "type": "string" },
+                        "remotePort": { "type": "integer", "minimum": 1, "maximum": 65535 }
+                    },
+                    "required": ["session", "localPort", "remotePort"],
+                    "additionalProperties": false
+                })
+            ),
+            tool_def(
+                "remove_port_forward",
+                "Remove a TCP tunnel (port forward) rule by its localPort on an open RustDesk port forward session.",
+                json!({
+                    "type": "object",
+                    "properties": {
+                        "session": { "type": "string" },
+                        "localPort": { "type": "integer", "minimum": 1, "maximum": 65535 }
+                    },
+                    "required": ["session", "localPort"],
+                    "additionalProperties": false
+                })
             )
         ]
     })
@@ -589,6 +639,22 @@ fn handle_tool_call(params: Option<&Value>) -> Result<Value, ProtocolError> {
         "cancel_file_transfer" => tool_payload_result(cancel_file_transfer(
             required_str(args, "session")?,
             required_i32(args, "jobId")?,
+        )),
+        "open_port_forward_session" => {
+            tool_payload_result(open_port_forward_session(required_str(args, "id")?))
+        }
+        "list_port_forwards" => {
+            tool_payload_result(list_port_forwards(required_str(args, "session")?))
+        }
+        "add_port_forward" => tool_payload_result(add_port_forward(
+            required_str(args, "session")?,
+            required_port(args, "localPort")?,
+            optional_str(args, "remoteHost")?.unwrap_or("localhost"),
+            required_port(args, "remotePort")?,
+        )),
+        "remove_port_forward" => tool_payload_result(remove_port_forward(
+            required_str(args, "session")?,
+            required_port(args, "localPort")?,
         )),
         _ => {
             return Err(ProtocolError::new(
@@ -1256,6 +1322,7 @@ fn resolve_actual_session_any(session_handle: &str) -> Result<SessionID, String>
         ConnType::DEFAULT_CONN => resolve_actual_session_id(session_handle),
         ConnType::TERMINAL => resolve_actual_terminal_session_id(session_handle),
         ConnType::FILE_TRANSFER => resolve_actual_file_transfer_session_id(session_handle),
+        ConnType::PORT_FORWARD => resolve_actual_port_forward_session_id(session_handle),
         _ => Err(format!("unsupported MCP session type for '{session_handle}'")),
     }
 }
@@ -1332,6 +1399,7 @@ fn wait_for_session_ready(session_id: SessionID, timeout: Duration) -> bool {
                 ConnType::DEFAULT_CONN => snapshot.width > 0 && snapshot.height > 0,
                 ConnType::FILE_TRANSFER => snapshot.peer_ready || has_cached_remote_dir(session_id),
                 ConnType::TERMINAL => snapshot.peer_ready,
+                ConnType::PORT_FORWARD => true,
                 _ => snapshot.peer_ready || (snapshot.width > 0 && snapshot.height > 0),
             };
             if ready {
@@ -3338,8 +3406,251 @@ mod file_transfer_tests {
             "download_path",
             "get_file_transfer_status",
             "cancel_file_transfer",
+            "open_port_forward_session",
+            "list_port_forwards",
+            "add_port_forward",
+            "remove_port_forward",
         ] {
             assert!(names.contains(&expected), "missing MCP tool {expected}");
         }
     }
+}
+
+fn required_port(args: &Map<String, Value>, key: &str) -> Result<i32, ProtocolError> {
+    let port = required_i32(args, key)?;
+    if !(1..=65535).contains(&port) {
+        return Err(ProtocolError::new(
+            -32602,
+            format!("'{key}' must be between 1 and 65535"),
+        ));
+    }
+    Ok(port)
+}
+
+fn port_forward_snapshots(peer_id: &str) -> Vec<AgentBridgeSessionSnapshot> {
+    flutter::agent_bridge_list_sessions()
+        .into_iter()
+        .filter(|snapshot| {
+            snapshot.peer_id == peer_id && snapshot.conn_type == ConnType::PORT_FORWARD
+        })
+        .collect()
+}
+
+fn port_forward_session_ids(peer_id: &str) -> HashSet<SessionID> {
+    port_forward_snapshots(peer_id)
+        .into_iter()
+        .map(|snapshot| snapshot.session_id)
+        .collect()
+}
+
+fn latest_port_forward_session(peer_id: &str) -> Option<AgentBridgeSessionSnapshot> {
+    port_forward_snapshots(peer_id)
+        .into_iter()
+        .max_by_key(|snapshot| snapshot.session_id)
+}
+
+fn wait_for_port_forward_session(
+    peer_id: &str,
+    before: &HashSet<SessionID>,
+    timeout: Duration,
+) -> Option<AgentBridgeSessionSnapshot> {
+    let deadline = Instant::now() + timeout;
+    while Instant::now() < deadline {
+        if let Some(snapshot) = port_forward_snapshots(peer_id)
+            .into_iter()
+            .find(|snapshot| !before.contains(&snapshot.session_id))
+        {
+            return Some(snapshot);
+        }
+        std::thread::sleep(Duration::from_millis(200));
+    }
+    None
+}
+
+fn resolve_actual_port_forward_session_id(session_handle: &str) -> Result<SessionID, String> {
+    if let Ok(session_id) = SessionID::from_str(session_handle) {
+        if let Some(session) = flutter::sessions::get_session_by_session_id(&session_id) {
+            if session.lc.read().unwrap().conn_type == ConnType::PORT_FORWARD {
+                return Ok(session_id);
+            }
+        }
+    }
+
+    let state = desktop_session_registry()
+        .lock()
+        .unwrap()
+        .get(session_handle)
+        .cloned()
+        .ok_or_else(|| format!("unknown port forward session '{session_handle}'"))?;
+
+    if let Some(snapshot) = latest_port_forward_session(&state.peer_id) {
+        desktop_session_registry()
+            .lock()
+            .unwrap()
+            .entry(session_handle.to_string())
+            .and_modify(|entry| entry.last_actual_session = Some(snapshot.session_id));
+        return Ok(snapshot.session_id);
+    }
+
+    if let Some(session_id) = state.last_actual_session {
+        if let Some(session) = flutter::sessions::get_session_by_session_id(&session_id) {
+            if session.lc.read().unwrap().conn_type == ConnType::PORT_FORWARD {
+                return Ok(session_id);
+            }
+        }
+    }
+
+    Err(format!(
+        "port forward session '{}' for peer '{}' is not ready",
+        session_handle, state.peer_id
+    ))
+}
+
+fn session_port_forwards(session_id: SessionID) -> Vec<(i32, String, i32)> {
+    flutter::sessions::get_session_by_session_id(&session_id)
+        .map(|session| session.lc.read().unwrap().port_forwards.clone())
+        .unwrap_or_default()
+}
+
+fn port_forwards_json(forwards: &[(i32, String, i32)]) -> Value {
+    Value::Array(
+        forwards
+            .iter()
+            .map(|(local_port, remote_host, remote_port)| {
+                json!({
+                    "localPort": local_port,
+                    "remoteHost": if remote_host.is_empty() { "localhost" } else { remote_host.as_str() },
+                    "remotePort": remote_port
+                })
+            })
+            .collect(),
+    )
+}
+
+fn wait_for_local_tcp_listener(local_port: i32, timeout: Duration) -> bool {
+    let Ok(port) = u16::try_from(local_port) else {
+        return false;
+    };
+    let addr = std::net::SocketAddr::from(([127, 0, 0, 1], port));
+    let deadline = Instant::now() + timeout;
+    while Instant::now() < deadline {
+        if TcpListener::bind(addr).is_err() {
+            return true;
+        }
+        std::thread::sleep(Duration::from_millis(120));
+    }
+    false
+}
+
+fn open_port_forward_session(peer_id: &str) -> Result<Value, String> {
+    ensure_mcp_enabled()?;
+    clear_local_input_lock_for_peer(peer_id);
+
+    if let Some(snapshot) = latest_port_forward_session(peer_id) {
+        let session_handle =
+            new_session_handle(peer_id, ConnType::PORT_FORWARD, Some(snapshot.session_id));
+        let needs_password = flutter_ffi::session_get_remember(snapshot.session_id)
+            .map(|remember| !remember)
+            .unwrap_or(true);
+        let forwards = session_port_forwards(snapshot.session_id);
+        return Ok(json!({
+            "success": true,
+            "session": session_handle,
+            "actualSession": snapshot.session_id.to_string(),
+            "peerId": peer_id,
+            "needsPassword": needs_password,
+            "portForwards": port_forwards_json(&forwards)
+        }));
+    }
+
+    let before = port_forward_session_ids(peer_id);
+    crate::run_me(vec!["--port-forward", peer_id]).map_err(|error| {
+        format!("failed to launch the RustDesk port forward connection for '{peer_id}': {error}")
+    })?;
+
+    let snapshot = wait_for_port_forward_session(peer_id, &before, SESSION_OPEN_TIMEOUT)
+        .or_else(|| latest_port_forward_session(peer_id))
+        .ok_or_else(|| {
+            format!("RustDesk did not open a port forward session for '{peer_id}'")
+        })?;
+    let session_handle =
+        new_session_handle(peer_id, ConnType::PORT_FORWARD, Some(snapshot.session_id));
+    let needs_password = flutter_ffi::session_get_remember(snapshot.session_id)
+        .map(|remember| !remember)
+        .unwrap_or(true);
+    let forwards = session_port_forwards(snapshot.session_id);
+
+    Ok(json!({
+        "success": true,
+        "session": session_handle,
+        "actualSession": snapshot.session_id.to_string(),
+        "peerId": peer_id,
+        "needsPassword": needs_password,
+        "portForwards": port_forwards_json(&forwards)
+    }))
+}
+
+fn list_port_forwards(session_handle: &str) -> Result<Value, String> {
+    ensure_mcp_enabled()?;
+    let session_id = resolve_actual_port_forward_session_id(session_handle)?;
+    let forwards = session_port_forwards(session_id);
+    Ok(json!({
+        "success": true,
+        "session": session_handle,
+        "actualSession": session_id.to_string(),
+        "count": forwards.len(),
+        "portForwards": port_forwards_json(&forwards)
+    }))
+}
+
+fn add_port_forward(
+    session_handle: &str,
+    local_port: i32,
+    remote_host: &str,
+    remote_port: i32,
+) -> Result<Value, String> {
+    ensure_mcp_enabled()?;
+    let session_id = resolve_actual_port_forward_session_id(session_handle)?;
+    let host = if remote_host.trim().is_empty() {
+        "localhost".to_string()
+    } else {
+        remote_host.trim().to_string()
+    };
+
+    let existing = session_port_forwards(session_id);
+    if existing.iter().any(|(port, _, _)| *port == local_port) {
+        return Err(format!(
+            "localPort {local_port} is already forwarded on session '{session_handle}'"
+        ));
+    }
+
+    flutter_ffi::session_add_port_forward(session_id, local_port, host.clone(), remote_port);
+    let listening = wait_for_local_tcp_listener(local_port, Duration::from_secs(3));
+    let forwards = session_port_forwards(session_id);
+
+    Ok(json!({
+        "success": true,
+        "session": session_handle,
+        "actualSession": session_id.to_string(),
+        "localPort": local_port,
+        "remoteHost": host,
+        "remotePort": remote_port,
+        "listening": listening,
+        "portForwards": port_forwards_json(&forwards)
+    }))
+}
+
+fn remove_port_forward(session_handle: &str, local_port: i32) -> Result<Value, String> {
+    ensure_mcp_enabled()?;
+    let session_id = resolve_actual_port_forward_session_id(session_handle)?;
+    flutter_ffi::session_remove_port_forward(session_id, local_port);
+    std::thread::sleep(Duration::from_millis(150));
+    let forwards = session_port_forwards(session_id);
+    Ok(json!({
+        "success": true,
+        "session": session_handle,
+        "actualSession": session_id.to_string(),
+        "removedLocalPort": local_port,
+        "portForwards": port_forwards_json(&forwards)
+    }))
 }
