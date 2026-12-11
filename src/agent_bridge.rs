@@ -1,4 +1,5 @@
 use crate::{
+    client::{Data, Interface},
     flutter::{
         self, AgentBridgeDisplaySnapshot, AgentBridgeFrameSnapshot, AgentBridgeSessionSnapshot,
         FlutterSession,
@@ -6,7 +7,7 @@ use crate::{
     flutter_ffi::{self, SessionID},
     input::{
         MOUSE_BUTTON_LEFT, MOUSE_BUTTON_RIGHT, MOUSE_BUTTON_WHEEL, MOUSE_TYPE_DOWN,
-        MOUSE_TYPE_MOVE, MOUSE_TYPE_UP,
+        MOUSE_TYPE_MOVE, MOUSE_TYPE_UP, MOUSE_TYPE_WHEEL,
     },
 };
 use encoding_rs::GBK;
@@ -15,8 +16,8 @@ use hbb_common::{
     config::LocalConfig,
     log,
     message_proto::{
-        terminal_response, ControlKey, FileEntry, FileType, KeyEvent, KeyboardMode,
-        ReadEmptyDirsResponse, TerminalResponse,
+        terminal_response, Clipboard, ClipboardFormat, ControlKey, FileEntry, FileType, KeyEvent,
+        KeyboardMode, Message, ReadEmptyDirsResponse, TerminalResponse,
     },
     rendezvous_proto::ConnType,
 };
@@ -67,6 +68,8 @@ static FILE_TRANSFER_JOBS: OnceLock<Mutex<HashMap<(SessionID, i32), FileTransfer
 static PORT_FORWARD_EVENT_SEQ: AtomicU64 = AtomicU64::new(1);
 static PORT_FORWARD_STATES: OnceLock<Mutex<HashMap<(String, i32), PortForwardRuntimeEntry>>> =
     OnceLock::new();
+static REMOTE_CLIPBOARD_CACHE: OnceLock<Mutex<HashMap<String, CachedClipboard>>> = OnceLock::new();
+static TERMINAL_EXEC_NONCE: AtomicU64 = AtomicU64::new(1);
 
 thread_local! {
     static AGENT_INPUT_BYPASS: Cell<u32> = const { Cell::new(0) };
@@ -518,6 +521,249 @@ fn tools_list() -> Value {
                     "required": ["session", "localPort"],
                     "additionalProperties": false
                 })
+            ),
+            tool_def(
+                "list_peers",
+                "List locally saved/recent, favorite, and discovered LAN RustDesk peers (ID, alias, hostname, username, platform; never exposes passwords).",
+                json!({
+                    "type": "object",
+                    "properties": {
+                        "includeLan": { "type": "boolean" }
+                    },
+                    "additionalProperties": false
+                })
+            ),
+            tool_def(
+                "list_sessions",
+                "List all currently active RustDesk sessions (desktop, terminal, file transfer, port forward).",
+                json!({
+                    "type": "object",
+                    "properties": {},
+                    "additionalProperties": false
+                })
+            ),
+            tool_def(
+                "close_session",
+                "Close an open RustDesk session by its MCP session handle or actual session UUID.",
+                json!({
+                    "type": "object",
+                    "properties": {
+                        "session": { "type": "string" }
+                    },
+                    "required": ["session"],
+                    "additionalProperties": false
+                })
+            ),
+            tool_def(
+                "terminal_exec",
+                "Execute a command in an open RustDesk terminal session and wait for completion, returning captured output between unique markers.",
+                json!({
+                    "type": "object",
+                    "properties": {
+                        "session": { "type": "string" },
+                        "terminalId": { "type": "integer" },
+                        "command": { "type": "string" },
+                        "timeoutSeconds": { "type": "integer", "minimum": 1, "maximum": 600 },
+                        "limit": { "type": "integer", "minimum": 1 }
+                    },
+                    "required": ["session", "command"],
+                    "additionalProperties": false
+                })
+            ),
+            tool_def(
+                "mouse_scroll",
+                "Scroll the remote mouse wheel on a desktop session. Positive deltaY scrolls up, negative deltaY scrolls down.",
+                json!({
+                    "type": "object",
+                    "properties": {
+                        "session": { "type": "string" },
+                        "deltaY": { "type": "integer" },
+                        "deltaX": { "type": "integer" },
+                        "x": { "type": "integer", "minimum": 0 },
+                        "y": { "type": "integer", "minimum": 0 }
+                    },
+                    "required": ["session", "deltaY"],
+                    "additionalProperties": false
+                })
+            ),
+            tool_def(
+                "mouse_drag",
+                "Drag the remote mouse from (fromX, fromY) to (toX, toY) while holding a mouse button.",
+                json!({
+                    "type": "object",
+                    "properties": {
+                        "session": { "type": "string" },
+                        "fromX": { "type": "integer", "minimum": 0 },
+                        "fromY": { "type": "integer", "minimum": 0 },
+                        "toX": { "type": "integer", "minimum": 0 },
+                        "toY": { "type": "integer", "minimum": 0 },
+                        "button": { "type": "string" },
+                        "steps": { "type": "integer", "minimum": 1, "maximum": 50 }
+                    },
+                    "required": ["session", "fromX", "fromY", "toX", "toY"],
+                    "additionalProperties": false
+                })
+            ),
+            tool_def(
+                "delete_remote_path",
+                "Delete a remote file or directory (set recursive=true for directories) on an open RustDesk file transfer session.",
+                json!({
+                    "type": "object",
+                    "properties": {
+                        "session": { "type": "string" },
+                        "path": { "type": "string" },
+                        "recursive": { "type": "boolean" }
+                    },
+                    "required": ["session", "path"],
+                    "additionalProperties": false
+                })
+            ),
+            tool_def(
+                "rename_remote_path",
+                "Rename a remote file or directory on an open RustDesk file transfer session.",
+                json!({
+                    "type": "object",
+                    "properties": {
+                        "session": { "type": "string" },
+                        "path": { "type": "string" },
+                        "newName": { "type": "string" }
+                    },
+                    "required": ["session", "path", "newName"],
+                    "additionalProperties": false
+                })
+            ),
+            tool_def(
+                "send_ctrl_alt_del",
+                "Send Ctrl+Alt+Del to a remote desktop session (useful for Windows lock/login screens).",
+                json!({
+                    "type": "object",
+                    "properties": {
+                        "session": { "type": "string" }
+                    },
+                    "required": ["session"],
+                    "additionalProperties": false
+                })
+            ),
+            tool_def(
+                "lock_remote_screen",
+                "Lock the remote desktop screen.",
+                json!({
+                    "type": "object",
+                    "properties": {
+                        "session": { "type": "string" }
+                    },
+                    "required": ["session"],
+                    "additionalProperties": false
+                })
+            ),
+            tool_def(
+                "toggle_privacy_mode",
+                "Enable or disable privacy mode (black out the remote physical display) on a desktop session.",
+                json!({
+                    "type": "object",
+                    "properties": {
+                        "session": { "type": "string" },
+                        "enabled": { "type": "boolean" },
+                        "implKey": { "type": "string" }
+                    },
+                    "required": ["session", "enabled"],
+                    "additionalProperties": false
+                })
+            ),
+            tool_def(
+                "elevate_session",
+                "Request elevation (UAC / administrator privileges) on a remote desktop session. Omit username/password for direct elevation.",
+                json!({
+                    "type": "object",
+                    "properties": {
+                        "session": { "type": "string" },
+                        "username": { "type": "string" },
+                        "password": { "type": "string" }
+                    },
+                    "required": ["session"],
+                    "additionalProperties": false
+                })
+            ),
+            tool_def(
+                "change_resolution",
+                "Change the resolution of a remote display on a desktop session.",
+                json!({
+                    "type": "object",
+                    "properties": {
+                        "session": { "type": "string" },
+                        "display": { "type": "integer", "minimum": 0 },
+                        "width": { "type": "integer", "minimum": 320 },
+                        "height": { "type": "integer", "minimum": 240 }
+                    },
+                    "required": ["session", "display", "width", "height"],
+                    "additionalProperties": false
+                })
+            ),
+            tool_def(
+                "toggle_virtual_display",
+                "Enable or disable a virtual display on a remote desktop session.",
+                json!({
+                    "type": "object",
+                    "properties": {
+                        "session": { "type": "string" },
+                        "index": { "type": "integer", "minimum": 0 },
+                        "enabled": { "type": "boolean" }
+                    },
+                    "required": ["session", "index", "enabled"],
+                    "additionalProperties": false
+                })
+            ),
+            tool_def(
+                "write_remote_clipboard",
+                "Write plain UTF-8 text directly to the remote peer's clipboard over a desktop session.",
+                json!({
+                    "type": "object",
+                    "properties": {
+                        "session": { "type": "string" },
+                        "text": { "type": "string" }
+                    },
+                    "required": ["session", "text"],
+                    "additionalProperties": false
+                })
+            ),
+            tool_def(
+                "read_remote_clipboard",
+                "Read the most recent text synced from the remote peer's clipboard on a desktop session.",
+                json!({
+                    "type": "object",
+                    "properties": {
+                        "session": { "type": "string" }
+                    },
+                    "required": ["session"],
+                    "additionalProperties": false
+                })
+            ),
+            tool_def(
+                "set_recording",
+                "Start or stop local screen recording for a RustDesk desktop session.",
+                json!({
+                    "type": "object",
+                    "properties": {
+                        "session": { "type": "string" },
+                        "enabled": { "type": "boolean" }
+                    },
+                    "required": ["session", "enabled"],
+                    "additionalProperties": false
+                })
+            ),
+            tool_def(
+                "input_2fa",
+                "Submit a 2FA verification code for a pending RustDesk session.",
+                json!({
+                    "type": "object",
+                    "properties": {
+                        "session": { "type": "string" },
+                        "code": { "type": "string" },
+                        "trustThisDevice": { "type": "boolean" }
+                    },
+                    "required": ["session", "code"],
+                    "additionalProperties": false
+                })
             )
         ]
     })
@@ -658,6 +904,93 @@ fn handle_tool_call(params: Option<&Value>) -> Result<Value, ProtocolError> {
         "remove_port_forward" => tool_payload_result(remove_port_forward(
             required_str(args, "session")?,
             required_port(args, "localPort")?,
+        )),
+        "list_peers" => tool_payload_result(list_peers(
+            optional_bool(args, "includeLan")?.unwrap_or(false),
+        )),
+        "list_sessions" => tool_payload_result(list_sessions()),
+        "close_session" => tool_payload_result(close_session(required_str(args, "session")?)),
+        "terminal_exec" => tool_payload_result(terminal_exec(
+            required_str(args, "session")?,
+            optional_i32(args, "terminalId")?.unwrap_or(1),
+            required_str(args, "command")?,
+            optional_u32(args, "timeoutSeconds")?
+                .unwrap_or(30)
+                .clamp(1, 600),
+            optional_u32(args, "limit")?.unwrap_or(32768) as usize,
+        )),
+        "mouse_scroll" => tool_payload_result(mouse_scroll(
+            required_str(args, "session")?,
+            required_i32(args, "deltaY")?,
+            optional_i32(args, "deltaX")?.unwrap_or(0),
+            optional_u32(args, "x")?
+                .map(|value| coordinate(value, "x"))
+                .transpose()?,
+            optional_u32(args, "y")?
+                .map(|value| coordinate(value, "y"))
+                .transpose()?,
+        )),
+        "mouse_drag" => tool_payload_result(mouse_drag(
+            required_str(args, "session")?,
+            coordinate(required_u32(args, "fromX")?, "fromX")?,
+            coordinate(required_u32(args, "fromY")?, "fromY")?,
+            coordinate(required_u32(args, "toX")?, "toX")?,
+            coordinate(required_u32(args, "toY")?, "toY")?,
+            optional_str(args, "button")?.unwrap_or("left"),
+            optional_u32(args, "steps")?.unwrap_or(8).clamp(1, 50),
+        )),
+        "delete_remote_path" => tool_payload_result(delete_remote_path(
+            required_str(args, "session")?,
+            required_str(args, "path")?,
+            optional_bool(args, "recursive")?.unwrap_or(false),
+        )),
+        "rename_remote_path" => tool_payload_result(rename_remote_path(
+            required_str(args, "session")?,
+            required_str(args, "path")?,
+            required_str(args, "newName")?,
+        )),
+        "send_ctrl_alt_del" => {
+            tool_payload_result(send_ctrl_alt_del(required_str(args, "session")?))
+        }
+        "lock_remote_screen" => {
+            tool_payload_result(lock_remote_screen(required_str(args, "session")?))
+        }
+        "toggle_privacy_mode" => tool_payload_result(toggle_privacy_mode(
+            required_str(args, "session")?,
+            required_bool(args, "enabled")?,
+            optional_str(args, "implKey")?.unwrap_or(""),
+        )),
+        "elevate_session" => tool_payload_result(elevate_session(
+            required_str(args, "session")?,
+            optional_str(args, "username")?,
+            optional_str(args, "password")?,
+        )),
+        "change_resolution" => tool_payload_result(change_resolution(
+            required_str(args, "session")?,
+            required_i32(args, "display")?,
+            required_i32(args, "width")?,
+            required_i32(args, "height")?,
+        )),
+        "toggle_virtual_display" => tool_payload_result(toggle_virtual_display(
+            required_str(args, "session")?,
+            required_i32(args, "index")?,
+            required_bool(args, "enabled")?,
+        )),
+        "write_remote_clipboard" => tool_payload_result(write_remote_clipboard(
+            required_str(args, "session")?,
+            required_str(args, "text")?,
+        )),
+        "read_remote_clipboard" => {
+            tool_payload_result(read_remote_clipboard(required_str(args, "session")?))
+        }
+        "set_recording" => tool_payload_result(set_recording(
+            required_str(args, "session")?,
+            required_bool(args, "enabled")?,
+        )),
+        "input_2fa" => tool_payload_result(input_2fa(
+            required_str(args, "session")?,
+            required_str(args, "code")?,
+            optional_bool(args, "trustThisDevice")?.unwrap_or(false),
         )),
         _ => {
             return Err(ProtocolError::new(
@@ -2275,6 +2608,8 @@ enum FileTransferDirection {
     Upload,
     Download,
     CreateDir,
+    Delete,
+    Rename,
 }
 
 impl FileTransferDirection {
@@ -2283,6 +2618,8 @@ impl FileTransferDirection {
             Self::Upload => "upload",
             Self::Download => "download",
             Self::CreateDir => "create_dir",
+            Self::Delete => "delete",
+            Self::Rename => "rename",
         }
     }
 }
@@ -3413,9 +3750,36 @@ mod file_transfer_tests {
             "list_port_forwards",
             "add_port_forward",
             "remove_port_forward",
+            "list_peers",
+            "list_sessions",
+            "close_session",
+            "terminal_exec",
+            "mouse_scroll",
+            "mouse_drag",
+            "delete_remote_path",
+            "rename_remote_path",
+            "send_ctrl_alt_del",
+            "lock_remote_screen",
+            "toggle_privacy_mode",
+            "elevate_session",
+            "change_resolution",
+            "toggle_virtual_display",
+            "write_remote_clipboard",
+            "read_remote_clipboard",
+            "set_recording",
+            "input_2fa",
         ] {
             assert!(names.contains(&expected), "missing MCP tool {expected}");
         }
+    }
+
+    #[test]
+    fn extract_marked_terminal_output_strips_markers() {
+        let raw = "C:\\>echo __S__\n__S__\nhello world\nline 2\nC:\\>echo __E__\n__E__\n";
+        assert_eq!(
+            extract_marked_terminal_output(raw, "__S__", "__E__"),
+            Some("hello world\nline 2".to_string())
+        );
     }
 }
 
@@ -3754,5 +4118,708 @@ fn remove_port_forward(session_handle: &str, local_port: i32) -> Result<Value, S
         "removedLocalPort": local_port,
         "closed": closed,
         "portForwards": port_forwards_json(&forwards)
+    }))
+}
+
+fn required_bool(args: &Map<String, Value>, key: &str) -> Result<bool, ProtocolError> {
+    args.get(key)
+        .and_then(Value::as_bool)
+        .ok_or_else(|| ProtocolError::new(-32602, format!("missing or invalid boolean '{key}'")))
+}
+
+fn optional_i32(args: &Map<String, Value>, key: &str) -> Result<Option<i32>, ProtocolError> {
+    let Some(value) = args.get(key) else {
+        return Ok(None);
+    };
+    let value = value
+        .as_i64()
+        .ok_or_else(|| ProtocolError::new(-32602, format!("'{key}' must be an integer")))?;
+    let value = value.try_into().map_err(|_| {
+        ProtocolError::new(
+            -32602,
+            format!("'{key}' is outside the supported integer range"),
+        )
+    })?;
+    Ok(Some(value))
+}
+
+#[derive(Debug, Clone)]
+struct CachedClipboard {
+    text: String,
+    updated_at_ms: u64,
+}
+
+pub fn record_remote_clipboards(peer_id: &str, clipboards: &[Clipboard]) {
+    if peer_id.is_empty() || clipboards.is_empty() {
+        return;
+    }
+    let mut latest_text = None;
+    for cb in clipboards {
+        if cb.format.enum_value_or_default() != ClipboardFormat::Text {
+            continue;
+        }
+        let bytes = if cb.compress {
+            hbb_common::compress::decompress(&cb.content)
+        } else {
+            cb.content.to_vec()
+        };
+        if let Ok(text) = String::from_utf8(bytes) {
+            latest_text = Some(text);
+        }
+    }
+    let Some(text) = latest_text else {
+        return;
+    };
+    let updated_at_ms = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|duration| duration.as_millis().min(u64::MAX as u128) as u64)
+        .unwrap_or_default();
+    let cache = REMOTE_CLIPBOARD_CACHE.get_or_init(|| Mutex::new(HashMap::new()));
+    if let Ok(mut cache) = cache.lock() {
+        cache.insert(
+            peer_id.to_string(),
+            CachedClipboard {
+                text,
+                updated_at_ms,
+            },
+        );
+    }
+}
+
+fn conn_type_name(conn_type: ConnType) -> &'static str {
+    match conn_type {
+        ConnType::DEFAULT_CONN => "desktop",
+        ConnType::FILE_TRANSFER => "file_transfer",
+        ConnType::PORT_FORWARD => "port_forward",
+        ConnType::RDP => "rdp",
+        ConnType::VIEW_CAMERA => "view_camera",
+        ConnType::TERMINAL => "terminal",
+    }
+}
+
+fn sanitize_peer_entry(value: &Value, fav_set: &HashSet<String>, source: &str) -> Option<Value> {
+    let obj = value.as_object()?;
+    let id = obj.get("id").and_then(Value::as_str)?.trim();
+    if id.is_empty() {
+        return None;
+    }
+    let pick = |key: &str| {
+        obj.get(key)
+            .and_then(Value::as_str)
+            .unwrap_or_default()
+            .to_string()
+    };
+    Some(json!({
+        "id": id,
+        "alias": pick("alias"),
+        "hostname": pick("hostname"),
+        "username": pick("username"),
+        "platform": pick("platform"),
+        "favorite": fav_set.contains(id),
+        "source": source
+    }))
+}
+
+fn list_peers(include_lan: bool) -> Result<Value, String> {
+    ensure_mcp_enabled()?;
+    let fav_ids = flutter_ffi::main_get_fav();
+    let fav_set: HashSet<String> = fav_ids.iter().cloned().collect();
+
+    let recent_json = flutter_ffi::main_load_recent_peers_for_ab("[]".to_string());
+    let mut peers = Vec::new();
+    let mut seen = HashSet::new();
+    if let Ok(Value::Array(items)) = serde_json::from_str::<Value>(&recent_json) {
+        for item in &items {
+            if let Some(peer) = sanitize_peer_entry(item, &fav_set, "recent") {
+                if let Some(id) = peer.get("id").and_then(Value::as_str) {
+                    if seen.insert(id.to_string()) {
+                        peers.push(peer);
+                    }
+                }
+            }
+        }
+    }
+
+    if include_lan {
+        let lan_json = flutter_ffi::main_get_lan_peers();
+        if let Ok(Value::Array(items)) = serde_json::from_str::<Value>(&lan_json) {
+            for item in &items {
+                if let Some(peer) = sanitize_peer_entry(item, &fav_set, "lan") {
+                    if let Some(id) = peer.get("id").and_then(Value::as_str) {
+                        if seen.insert(id.to_string()) {
+                            peers.push(peer);
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    Ok(json!({
+        "success": true,
+        "count": peers.len(),
+        "favorites": fav_ids,
+        "peers": peers
+    }))
+}
+
+fn list_sessions() -> Result<Value, String> {
+    ensure_mcp_enabled()?;
+    let snapshots = flutter::agent_bridge_list_sessions();
+    let registry_snapshot: Vec<(String, DesktopSessionHandle)> = desktop_session_registry()
+        .lock()
+        .map(|reg| reg.iter().map(|(k, v)| (k.clone(), v.clone())).collect())
+        .unwrap_or_default();
+
+    let sessions = snapshots
+        .into_iter()
+        .map(|snapshot| {
+            let handles = registry_snapshot
+                .iter()
+                .filter(|(_, entry)| {
+                    entry.conn_type == snapshot.conn_type
+                        && entry.peer_id == snapshot.peer_id
+                        && entry.last_actual_session == Some(snapshot.session_id)
+                })
+                .map(|(handle, _)| handle.clone())
+                .collect::<Vec<_>>();
+            let connected = match snapshot.conn_type {
+                ConnType::DEFAULT_CONN => snapshot.width > 0 && snapshot.height > 0,
+                ConnType::FILE_TRANSFER => {
+                    snapshot.peer_ready || has_cached_remote_dir(snapshot.session_id)
+                }
+                ConnType::TERMINAL => snapshot.peer_ready,
+                ConnType::PORT_FORWARD => true,
+                _ => snapshot.peer_ready || (snapshot.width > 0 && snapshot.height > 0),
+            };
+            json!({
+                "actualSession": snapshot.session_id.to_string(),
+                "handles": handles,
+                "peerId": snapshot.peer_id,
+                "connType": conn_type_name(snapshot.conn_type),
+                "peerPlatform": snapshot.peer_platform,
+                "connected": connected,
+                "display": snapshot.display,
+                "displays": displays_json(&snapshot.displays)
+            })
+        })
+        .collect::<Vec<_>>();
+
+    Ok(json!({
+        "success": true,
+        "count": sessions.len(),
+        "sessions": sessions
+    }))
+}
+
+fn resolve_any_session_id_including_raw(session_handle: &str) -> Result<SessionID, String> {
+    if let Ok(session_id) = resolve_actual_session_any(session_handle) {
+        return Ok(session_id);
+    }
+    if let Ok(session_id) = SessionID::from_str(session_handle) {
+        if flutter::sessions::get_session_by_session_id(&session_id).is_some() {
+            return Ok(session_id);
+        }
+    }
+    Err(format!("unknown session '{session_handle}'"))
+}
+
+fn close_session(session_handle: &str) -> Result<Value, String> {
+    ensure_mcp_enabled()?;
+    let session_id = resolve_any_session_id_including_raw(session_handle)?;
+    let peer_id = flutter::sessions::get_session_by_session_id(&session_id)
+        .map(|session| session.lc.read().unwrap().get_id().to_string())
+        .unwrap_or_default();
+
+    flutter_ffi::session_close(session_id);
+    if let Ok(mut reg) = desktop_session_registry().lock() {
+        reg.remove(session_handle);
+        reg.retain(|_, entry| entry.last_actual_session != Some(session_id));
+    }
+
+    Ok(json!({
+        "success": true,
+        "session": session_handle,
+        "actualSession": session_id.to_string(),
+        "peerId": peer_id,
+        "closed": true
+    }))
+}
+
+fn extract_marked_terminal_output(
+    text: &str,
+    start_marker: &str,
+    end_marker: &str,
+) -> Option<String> {
+    let lines: Vec<&str> = text.lines().collect();
+    let start_idx = lines.iter().position(|line| line.trim() == start_marker)?;
+    let end_rel_idx = lines[start_idx + 1..]
+        .iter()
+        .position(|line| line.trim() == end_marker)?;
+    let end_idx = start_idx + 1 + end_rel_idx;
+
+    let mut slice: Vec<&str> = lines[start_idx + 1..end_idx].to_vec();
+    if let Some(last) = slice.last() {
+        if last.contains(end_marker) {
+            slice.pop();
+        }
+    }
+    Some(slice.join("\n").trim().to_string())
+}
+
+fn terminal_exec(
+    session_handle: &str,
+    terminal_id: i32,
+    command: &str,
+    timeout_seconds: u32,
+    limit: usize,
+) -> Result<Value, String> {
+    ensure_mcp_enabled()?;
+    if command.trim().is_empty() {
+        return Err("command must not be empty".to_string());
+    }
+    let session_id = resolve_actual_terminal_session_id(session_handle)?;
+    let nonce = TERMINAL_EXEC_NONCE.fetch_add(1, Ordering::Relaxed);
+    let ts = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_millis() as u64)
+        .unwrap_or_default();
+    let start_marker = format!("__RDMCP_S_{ts}_{nonce}__");
+    let end_marker = format!("__RDMCP_E_{ts}_{nonce}__");
+
+    clear_terminal_output(session_id, terminal_id);
+    flutter_ffi::session_send_terminal_input(
+        session_id,
+        terminal_id,
+        format!("echo {start_marker}\r"),
+    );
+    std::thread::sleep(Duration::from_millis(80));
+    flutter_ffi::session_send_terminal_input(
+        session_id,
+        terminal_id,
+        format!("{}\r", command.trim_end_matches(['\r', '\n'])),
+    );
+    std::thread::sleep(Duration::from_millis(80));
+    flutter_ffi::session_send_terminal_input(
+        session_id,
+        terminal_id,
+        format!("echo {end_marker}\r"),
+    );
+
+    let deadline = Instant::now() + Duration::from_secs(timeout_seconds as u64);
+    let mut last_clean = String::new();
+    while Instant::now() < deadline {
+        let raw = cached_terminal_output(session_id, terminal_id, limit.max(65536));
+        let clean = strip_terminal_ansi(&raw);
+        if let Some(extracted) = extract_marked_terminal_output(&clean, &start_marker, &end_marker) {
+            let truncated = if extracted.chars().count() > limit {
+                extracted
+                    .chars()
+                    .skip(extracted.chars().count().saturating_sub(limit))
+                    .collect()
+            } else {
+                extracted
+            };
+            return Ok(json!({
+                "success": true,
+                "session": session_handle,
+                "actualSession": session_id.to_string(),
+                "terminalId": terminal_id,
+                "command": command,
+                "completed": true,
+                "output": truncated
+            }));
+        }
+        last_clean = clean;
+        std::thread::sleep(Duration::from_millis(120));
+    }
+
+    let tail = if last_clean.chars().count() > limit {
+        last_clean
+            .chars()
+            .skip(last_clean.chars().count().saturating_sub(limit))
+            .collect()
+    } else {
+        last_clean
+    };
+    Ok(json!({
+        "success": false,
+        "session": session_handle,
+        "actualSession": session_id.to_string(),
+        "terminalId": terminal_id,
+        "command": command,
+        "completed": false,
+        "timedOut": true,
+        "output": tail
+    }))
+}
+
+fn mouse_scroll(
+    session_handle: &str,
+    delta_y: i32,
+    delta_x: i32,
+    x: Option<i32>,
+    y: Option<i32>,
+) -> Result<Value, String> {
+    ensure_mcp_enabled()?;
+    let session_id = resolve_actual_session_id(session_handle)?;
+    let session = desktop_session(session_handle)?;
+    if let (Some(px), Some(py)) = (x, y) {
+        session.send_mouse_agent(MOUSE_TYPE_MOVE, px, py, false, false, false, false);
+        std::thread::sleep(Duration::from_millis(30));
+    }
+    session.send_mouse_agent(MOUSE_TYPE_WHEEL, delta_x, delta_y, false, false, false, false);
+    Ok(json!({
+        "success": true,
+        "session": session_handle,
+        "actualSession": session_id.to_string(),
+        "deltaX": delta_x,
+        "deltaY": delta_y,
+        "x": x,
+        "y": y
+    }))
+}
+
+fn mouse_drag(
+    session_handle: &str,
+    from_x: i32,
+    from_y: i32,
+    to_x: i32,
+    to_y: i32,
+    button: &str,
+    steps: u32,
+) -> Result<Value, String> {
+    ensure_mcp_enabled()?;
+    let session_id = resolve_actual_session_id(session_handle)?;
+    let session = desktop_session(session_handle)?;
+    let button_mask = mouse_button_mask(button)?;
+
+    session.send_mouse_agent(MOUSE_TYPE_MOVE, from_x, from_y, false, false, false, false);
+    std::thread::sleep(Duration::from_millis(25));
+    session.send_mouse_agent(
+        button_mask << 3 | MOUSE_TYPE_DOWN,
+        from_x,
+        from_y,
+        false,
+        false,
+        false,
+        false,
+    );
+    let step_count = steps.max(1);
+    for idx in 1..=step_count {
+        let ratio = idx as f64 / step_count as f64;
+        let cur_x = from_x + ((to_x - from_x) as f64 * ratio).round() as i32;
+        let cur_y = from_y + ((to_y - from_y) as f64 * ratio).round() as i32;
+        std::thread::sleep(Duration::from_millis(15));
+        session.send_mouse_agent(MOUSE_TYPE_MOVE, cur_x, cur_y, false, false, false, false);
+    }
+    std::thread::sleep(Duration::from_millis(20));
+    session.send_mouse_agent(
+        button_mask << 3 | MOUSE_TYPE_UP,
+        to_x,
+        to_y,
+        false,
+        false,
+        false,
+        false,
+    );
+
+    Ok(json!({
+        "success": true,
+        "session": session_handle,
+        "actualSession": session_id.to_string(),
+        "fromX": from_x,
+        "fromY": from_y,
+        "toX": to_x,
+        "toY": to_y,
+        "button": button,
+        "steps": step_count
+    }))
+}
+
+fn delete_remote_path(
+    session_handle: &str,
+    path: &str,
+    recursive: bool,
+) -> Result<Value, String> {
+    ensure_mcp_enabled()?;
+    if path.trim().is_empty() {
+        return Err("path must not be empty".to_string());
+    }
+    let session_id = resolve_actual_file_transfer_session_id(session_handle)?;
+    let job_id = next_mcp_file_job_id();
+    register_file_transfer_job(
+        session_id,
+        FileTransferJobState {
+            job_id,
+            direction: FileTransferDirection::Delete,
+            local_path: String::new(),
+            remote_path: path.to_string(),
+            is_dir: recursive,
+            overwrite_existing: true,
+            status: FileTransferStatus::Running,
+            total_files: 0,
+            total_size: 0,
+            finished_size: 0,
+            current_file_num: 0,
+            speed: 0.0,
+            error: None,
+        },
+    );
+
+    if recursive {
+        flutter_ffi::session_remove_all_empty_dirs(session_id, job_id, path.to_string(), true);
+    } else {
+        flutter_ffi::session_remove_file(session_id, job_id, path.to_string(), 0, true);
+    }
+
+    let state = wait_for_file_job(session_id, job_id, FILE_CREATE_DIR_WAIT_TIMEOUT).ok_or_else(
+        || format!("timed out deleting remote path '{path}' (job {job_id})"),
+    )?;
+    match state.status {
+        FileTransferStatus::Done => Ok(json!({
+            "success": true,
+            "session": session_handle,
+            "actualSession": session_id.to_string(),
+            "jobId": job_id,
+            "path": path,
+            "recursive": recursive
+        })),
+        FileTransferStatus::Error => Err(state
+            .error
+            .unwrap_or_else(|| format!("failed to delete remote path '{path}'"))),
+        FileTransferStatus::Cancelled => Err(format!("delete job {job_id} was cancelled")),
+        FileTransferStatus::Running => {
+            Err(format!("timed out deleting remote path '{path}' (job {job_id})"))
+        }
+    }
+}
+
+fn rename_remote_path(
+    session_handle: &str,
+    path: &str,
+    new_name: &str,
+) -> Result<Value, String> {
+    ensure_mcp_enabled()?;
+    if path.trim().is_empty() || new_name.trim().is_empty() {
+        return Err("path and newName must not be empty".to_string());
+    }
+    let session_id = resolve_actual_file_transfer_session_id(session_handle)?;
+    let job_id = next_mcp_file_job_id();
+    register_file_transfer_job(
+        session_id,
+        FileTransferJobState {
+            job_id,
+            direction: FileTransferDirection::Rename,
+            local_path: String::new(),
+            remote_path: path.to_string(),
+            is_dir: false,
+            overwrite_existing: true,
+            status: FileTransferStatus::Running,
+            total_files: 0,
+            total_size: 0,
+            finished_size: 0,
+            current_file_num: 0,
+            speed: 0.0,
+            error: None,
+        },
+    );
+
+    flutter_ffi::session_rename_file(session_id, job_id, path.to_string(), new_name.to_string(), true);
+
+    let state = wait_for_file_job(session_id, job_id, FILE_CREATE_DIR_WAIT_TIMEOUT).ok_or_else(
+        || format!("timed out renaming remote path '{path}' to '{new_name}' (job {job_id})"),
+    )?;
+    match state.status {
+        FileTransferStatus::Done => Ok(json!({
+            "success": true,
+            "session": session_handle,
+            "actualSession": session_id.to_string(),
+            "jobId": job_id,
+            "path": path,
+            "newName": new_name
+        })),
+        FileTransferStatus::Error => Err(state
+            .error
+            .unwrap_or_else(|| format!("failed to rename remote path '{path}'"))),
+        FileTransferStatus::Cancelled => Err(format!("rename job {job_id} was cancelled")),
+        FileTransferStatus::Running => Err(format!(
+            "timed out renaming remote path '{path}' to '{new_name}' (job {job_id})"
+        )),
+    }
+}
+
+fn send_ctrl_alt_del(session_handle: &str) -> Result<Value, String> {
+    ensure_mcp_enabled()?;
+    let session_id = resolve_actual_session_id(session_handle)?;
+    flutter_ffi::session_ctrl_alt_del(session_id);
+    Ok(json!({
+        "success": true,
+        "session": session_handle,
+        "actualSession": session_id.to_string()
+    }))
+}
+
+fn lock_remote_screen(session_handle: &str) -> Result<Value, String> {
+    ensure_mcp_enabled()?;
+    let session_id = resolve_actual_session_id(session_handle)?;
+    flutter_ffi::session_lock_screen(session_id);
+    Ok(json!({
+        "success": true,
+        "session": session_handle,
+        "actualSession": session_id.to_string()
+    }))
+}
+
+fn toggle_privacy_mode(
+    session_handle: &str,
+    enabled: bool,
+    impl_key: &str,
+) -> Result<Value, String> {
+    ensure_mcp_enabled()?;
+    let session_id = resolve_actual_session_id(session_handle)?;
+    flutter_ffi::session_toggle_privacy_mode(session_id, impl_key.to_string(), enabled);
+    Ok(json!({
+        "success": true,
+        "session": session_handle,
+        "actualSession": session_id.to_string(),
+        "enabled": enabled,
+        "implKey": impl_key
+    }))
+}
+
+fn elevate_session(
+    session_handle: &str,
+    username: Option<&str>,
+    password: Option<&str>,
+) -> Result<Value, String> {
+    ensure_mcp_enabled()?;
+    let session_id = resolve_actual_session_id(session_handle)?;
+    let mode = match (username, password) {
+        (Some(user), Some(pass)) if !user.trim().is_empty() => {
+            flutter_ffi::session_elevate_with_logon(
+                session_id,
+                user.to_string(),
+                pass.to_string(),
+            );
+            "logon"
+        }
+        _ => {
+            flutter_ffi::session_elevate_direct(session_id);
+            "direct"
+        }
+    };
+    Ok(json!({
+        "success": true,
+        "session": session_handle,
+        "actualSession": session_id.to_string(),
+        "mode": mode
+    }))
+}
+
+fn change_resolution(
+    session_handle: &str,
+    display: i32,
+    width: i32,
+    height: i32,
+) -> Result<Value, String> {
+    ensure_mcp_enabled()?;
+    let session_id = resolve_actual_session_id(session_handle)?;
+    flutter_ffi::session_change_resolution(session_id, display, width, height);
+    Ok(json!({
+        "success": true,
+        "session": session_handle,
+        "actualSession": session_id.to_string(),
+        "display": display,
+        "width": width,
+        "height": height
+    }))
+}
+
+fn toggle_virtual_display(
+    session_handle: &str,
+    index: i32,
+    enabled: bool,
+) -> Result<Value, String> {
+    ensure_mcp_enabled()?;
+    let session_id = resolve_actual_session_id(session_handle)?;
+    flutter_ffi::session_toggle_virtual_display(session_id, index, enabled);
+    Ok(json!({
+        "success": true,
+        "session": session_handle,
+        "actualSession": session_id.to_string(),
+        "index": index,
+        "enabled": enabled
+    }))
+}
+
+fn write_remote_clipboard(session_handle: &str, text: &str) -> Result<Value, String> {
+    ensure_mcp_enabled()?;
+    let session_id = resolve_actual_session_id(session_handle)?;
+    let session = desktop_session(session_handle)?;
+    let mut cb = Clipboard::new();
+    cb.content = text.as_bytes().to_vec().into();
+    cb.format = ClipboardFormat::Text.into();
+    let mut msg = Message::new();
+    msg.set_clipboard(cb);
+    session.send(Data::Message(msg));
+    Ok(json!({
+        "success": true,
+        "session": session_handle,
+        "actualSession": session_id.to_string(),
+        "chars": text.chars().count()
+    }))
+}
+
+fn read_remote_clipboard(session_handle: &str) -> Result<Value, String> {
+    ensure_mcp_enabled()?;
+    let session_id = resolve_actual_session_id(session_handle)?;
+    let session = desktop_session(session_handle)?;
+    let peer_id = session.lc.read().unwrap().get_id().to_string();
+    let cached = REMOTE_CLIPBOARD_CACHE
+        .get()
+        .and_then(|cache| cache.lock().ok())
+        .and_then(|cache| cache.get(&peer_id).cloned());
+    Ok(json!({
+        "success": true,
+        "session": session_handle,
+        "actualSession": session_id.to_string(),
+        "peerId": peer_id,
+        "hasContent": cached.is_some(),
+        "text": cached.as_ref().map(|item| item.text.clone()).unwrap_or_default(),
+        "updatedAtMs": cached.as_ref().map(|item| item.updated_at_ms).unwrap_or(0)
+    }))
+}
+
+fn set_recording(session_handle: &str, enabled: bool) -> Result<Value, String> {
+    ensure_mcp_enabled()?;
+    let session_id = resolve_actual_session_id(session_handle)?;
+    flutter_ffi::session_record_screen(session_id, enabled);
+    std::thread::sleep(Duration::from_millis(120));
+    let recording = flutter_ffi::session_get_is_recording(session_id).0;
+    Ok(json!({
+        "success": true,
+        "session": session_handle,
+        "actualSession": session_id.to_string(),
+        "requested": enabled,
+        "recording": recording
+    }))
+}
+
+fn input_2fa(
+    session_handle: &str,
+    code: &str,
+    trust_this_device: bool,
+) -> Result<Value, String> {
+    ensure_mcp_enabled()?;
+    let session_id = resolve_actual_session_any(session_handle)?;
+    flutter_ffi::session_send2fa(session_id, code.to_string(), trust_this_device);
+    let connected = wait_for_session_ready(session_id, SESSION_READY_TIMEOUT);
+    Ok(json!({
+        "success": true,
+        "session": session_handle,
+        "actualSession": session_id.to_string(),
+        "connected": connected,
+        "trustThisDevice": trust_this_device
     }))
 }
