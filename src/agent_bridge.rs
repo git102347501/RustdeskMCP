@@ -64,6 +64,9 @@ static FILE_EMPTY_DIRS_CACHE: OnceLock<Mutex<HashMap<SessionID, CachedEmptyDirs>
     OnceLock::new();
 static FILE_TRANSFER_JOBS: OnceLock<Mutex<HashMap<(SessionID, i32), FileTransferJobState>>> =
     OnceLock::new();
+static PORT_FORWARD_EVENT_SEQ: AtomicU64 = AtomicU64::new(1);
+static PORT_FORWARD_STATES: OnceLock<Mutex<HashMap<(String, i32), PortForwardRuntimeEntry>>> =
+    OnceLock::new();
 
 thread_local! {
     static AGENT_INPUT_BYPASS: Cell<u32> = const { Cell::new(0) };
@@ -3527,19 +3530,80 @@ fn port_forwards_json(forwards: &[(i32, String, i32)]) -> Value {
     )
 }
 
-fn wait_for_local_tcp_listener(local_port: i32, timeout: Duration) -> bool {
-    let Ok(port) = u16::try_from(local_port) else {
-        return false;
-    };
-    let addr = std::net::SocketAddr::from(([127, 0, 0, 1], port));
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum PortForwardRuntimeState {
+    Listening,
+    Stopped,
+    Error(String),
+}
+
+#[derive(Debug, Clone)]
+struct PortForwardRuntimeEntry {
+    seq: u64,
+    state: PortForwardRuntimeState,
+}
+
+fn next_port_forward_event_seq() -> u64 {
+    PORT_FORWARD_EVENT_SEQ.fetch_add(1, Ordering::Relaxed)
+}
+
+pub fn record_port_forward_listening(peer_id: &str, local_port: i32) {
+    set_port_forward_state(peer_id, local_port, PortForwardRuntimeState::Listening);
+}
+
+pub fn record_port_forward_stopped(peer_id: &str, local_port: i32) {
+    set_port_forward_state(peer_id, local_port, PortForwardRuntimeState::Stopped);
+}
+
+pub fn record_port_forward_error(peer_id: &str, local_port: i32, error: &str) {
+    set_port_forward_state(
+        peer_id,
+        local_port,
+        PortForwardRuntimeState::Error(error.to_string()),
+    );
+}
+
+fn set_port_forward_state(peer_id: &str, local_port: i32, state: PortForwardRuntimeState) {
+    let seq = next_port_forward_event_seq();
+    let cache = PORT_FORWARD_STATES.get_or_init(|| Mutex::new(HashMap::new()));
+    if let Ok(mut cache) = cache.lock() {
+        cache.insert(
+            (peer_id.to_string(), local_port),
+            PortForwardRuntimeEntry { seq, state },
+        );
+    }
+}
+
+fn get_port_forward_state(peer_id: &str, local_port: i32) -> Option<PortForwardRuntimeEntry> {
+    PORT_FORWARD_STATES
+        .get()?
+        .lock()
+        .ok()?
+        .get(&(peer_id.to_string(), local_port))
+        .cloned()
+}
+
+fn wait_for_port_forward_state_after(
+    peer_id: &str,
+    local_port: i32,
+    before_seq: u64,
+    timeout: Duration,
+) -> Option<PortForwardRuntimeEntry> {
     let deadline = Instant::now() + timeout;
     while Instant::now() < deadline {
-        if TcpListener::bind(addr).is_err() {
-            return true;
+        if let Some(entry) = get_port_forward_state(peer_id, local_port) {
+            if entry.seq > before_seq {
+                return Some(entry);
+            }
         }
-        std::thread::sleep(Duration::from_millis(120));
+        std::thread::sleep(Duration::from_millis(80));
     }
-    false
+    None
+}
+
+fn peer_id_for_port_forward_session(session_id: SessionID) -> Option<String> {
+    flutter::sessions::get_session_by_session_id(&session_id)
+        .map(|session| session.get_id().to_string())
 }
 
 fn open_port_forward_session(peer_id: &str) -> Result<Value, String> {
@@ -3624,8 +3688,29 @@ fn add_port_forward(
         ));
     }
 
+    let peer_id = peer_id_for_port_forward_session(session_id)
+        .ok_or_else(|| format!("unknown port forward session '{session_handle}'"))?;
+    let before_seq = get_port_forward_state(&peer_id, local_port)
+        .map(|entry| entry.seq)
+        .unwrap_or(0);
+
     flutter_ffi::session_add_port_forward(session_id, local_port, host.clone(), remote_port);
-    let listening = wait_for_local_tcp_listener(local_port, Duration::from_secs(3));
+    let state = wait_for_port_forward_state_after(
+        &peer_id,
+        local_port,
+        before_seq,
+        Duration::from_secs(5),
+    );
+    let listening = match state.as_ref().map(|entry| &entry.state) {
+        Some(PortForwardRuntimeState::Listening) => true,
+        Some(PortForwardRuntimeState::Error(err)) => {
+            flutter_ffi::session_remove_port_forward(session_id, local_port);
+            return Err(format!(
+                "failed to listen on 127.0.0.1:{local_port} for '{host}:{remote_port}': {err}"
+            ));
+        }
+        Some(PortForwardRuntimeState::Stopped) | None => false,
+    };
     let forwards = session_port_forwards(session_id);
 
     Ok(json!({
@@ -3643,14 +3728,31 @@ fn add_port_forward(
 fn remove_port_forward(session_handle: &str, local_port: i32) -> Result<Value, String> {
     ensure_mcp_enabled()?;
     let session_id = resolve_actual_port_forward_session_id(session_handle)?;
+    let peer_id = peer_id_for_port_forward_session(session_id)
+        .ok_or_else(|| format!("unknown port forward session '{session_handle}'"))?;
+    let prev = get_port_forward_state(&peer_id, local_port);
+    let was_listening = prev
+        .as_ref()
+        .map(|entry| entry.state == PortForwardRuntimeState::Listening)
+        .unwrap_or(false);
+    let before_seq = prev.map(|entry| entry.seq).unwrap_or(0);
+
     flutter_ffi::session_remove_port_forward(session_id, local_port);
-    std::thread::sleep(Duration::from_millis(150));
+    let closed = if was_listening {
+        wait_for_port_forward_state_after(&peer_id, local_port, before_seq, Duration::from_secs(3))
+            .map(|entry| entry.state == PortForwardRuntimeState::Stopped)
+            .unwrap_or(false)
+    } else {
+        std::thread::sleep(Duration::from_millis(120));
+        true
+    };
     let forwards = session_port_forwards(session_id);
     Ok(json!({
         "success": true,
         "session": session_handle,
         "actualSession": session_id.to_string(),
         "removedLocalPort": local_port,
+        "closed": closed,
         "portForwards": port_forwards_json(&forwards)
     }))
 }

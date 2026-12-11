@@ -54,9 +54,24 @@ pub async fn listen(
     remote_host: String,
     remote_port: i32,
 ) -> ResultType<()> {
-    let listener = tcp::new_listener(format!("127.0.0.1:{}", port), true).await?;
+    let listener = match tcp::new_listener(format!("127.0.0.1:{}", port), true).await {
+        Ok(listener) => listener,
+        Err(err) => {
+            #[cfg(all(
+                feature = "flutter",
+                not(any(target_os = "android", target_os = "ios"))
+            ))]
+            crate::agent_bridge::record_port_forward_error(&id, port, &err.to_string());
+            return Err(err);
+        }
+    };
     let addr = listener.local_addr()?;
     log::info!("listening on port {:?}", addr);
+    #[cfg(all(
+        feature = "flutter",
+        not(any(target_os = "android", target_os = "ios"))
+    ))]
+    crate::agent_bridge::record_port_forward_listening(&id, port);
     let is_rdp = port == 0;
     if is_rdp {
         run_rdp(addr.port());
@@ -71,7 +86,7 @@ pub async fn listen(
                 let password = password.clone();
                 let mut forward = Framed::new(forward, BytesCodec::new());
                 match connect_and_login(&id, &password, &mut ui_receiver, interface.clone(), &mut forward, key, token, is_rdp).await {
-                    Ok(Some(stream)) => {
+                    Ok(ConnectResult::Connected(stream)) => {
                         let interface = interface.clone();
                         tokio::spawn(async move {
                             if let Err(err) = run_forward(forward, stream).await {
@@ -80,15 +95,18 @@ pub async fn listen(
                             log::info!("connection from {:?} closed", addr);
                        });
                     }
+                    Ok(ConnectResult::Closed) => {
+                        break;
+                    }
+                    Ok(ConnectResult::Rejected) => {}
                     Err(err) => {
                         interface.on_establish_connection_error(err.to_string());
                     }
-                    _ => {}
                 }
             }
             d = ui_receiver.recv() => {
                 match d {
-                    Some(Data::Close) => {
+                    Some(Data::Close) | None => {
                         break;
                     }
                     Some(Data::NewRDP) => {
@@ -100,7 +118,19 @@ pub async fn listen(
             }
         }
     }
+    drop(listener);
+    #[cfg(all(
+        feature = "flutter",
+        not(any(target_os = "android", target_os = "ios"))
+    ))]
+    crate::agent_bridge::record_port_forward_stopped(&id, port);
     Ok(())
+}
+
+enum ConnectResult {
+    Connected(Stream),
+    Rejected,
+    Closed,
 }
 
 async fn connect_and_login(
@@ -112,7 +142,7 @@ async fn connect_and_login(
     key: &str,
     token: &str,
     is_rdp: bool,
-) -> ResultType<Option<Stream>> {
+) -> ResultType<ConnectResult> {
     let conn_type = if is_rdp {
         ConnType::RDP
     } else {
@@ -145,7 +175,7 @@ async fn connect_and_login(
                         Some(message::Union::LoginResponse(lr)) => match lr.union {
                             Some(login_response::Union::Error(err)) => {
                                 if !interface.handle_login_error(&err) {
-                                    return Ok(None);
+                                    return Ok(ConnectResult::Rejected);
                                 }
                             }
                             Some(login_response::Union::PeerInfo(pi)) => {
@@ -169,6 +199,9 @@ async fn connect_and_login(
             },
             d = ui_receiver.recv() => {
                 match d {
+                    Some(Data::Close) | None => {
+                        return Ok(ConnectResult::Closed);
+                    }
                     Some(Data::Login((os_username, os_password, password, remember))) => {
                         interface.handle_login_from_ui(os_username, os_password, password, remember, &mut stream).await;
                     }
@@ -182,7 +215,7 @@ async fn connect_and_login(
                 if let Some(Ok(bytes)) = res {
                     buffer.extend(bytes);
                 } else {
-                    return Ok(None);
+                    return Ok(ConnectResult::Rejected);
                 }
             },
         }
@@ -191,7 +224,7 @@ async fn connect_and_login(
     if !buffer.is_empty() {
         allow_err!(stream.send_bytes(buffer.into()).await);
     }
-    Ok(Some(stream))
+    Ok(ConnectResult::Connected(stream))
 }
 
 async fn run_forward(forward: Framed<TcpStream, BytesCodec>, stream: Stream) -> ResultType<()> {

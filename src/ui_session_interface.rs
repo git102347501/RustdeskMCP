@@ -2003,7 +2003,9 @@ pub async fn io_loop<T: InvokeUiSession>(handler: Session<T>, round: u32) {
                             continue;
                         }
                         let (sender, receiver) = mpsc::unbounded_channel::<Data>();
-                        queues.insert(port, sender);
+                        if let Some(old) = queues.insert(port, sender) {
+                            old.send(Data::Close).ok();
+                        }
                         let handler = handler.clone();
                         let key = key.clone();
                         let token = token.clone();
