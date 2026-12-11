@@ -3603,7 +3603,7 @@ fn wait_for_port_forward_state_after(
 
 fn peer_id_for_port_forward_session(session_id: SessionID) -> Option<String> {
     flutter::sessions::get_session_by_session_id(&session_id)
-        .map(|session| session.get_id().to_string())
+        .map(|session| session.lc.read().unwrap().get_id().to_string())
 }
 
 fn open_port_forward_session(peer_id: &str) -> Result<Value, String> {
