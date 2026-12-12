@@ -1342,8 +1342,8 @@ impl FlutterHandler {
                 }
             }
         }
-        #[cfg(not(any(target_os = "android", target_os = "ios")))]
-        self.agent_bridge_record_frame(display, rgba);
+        // The MCP agent bridge records the frame in `on_rgba_flutter_texture_render`, which
+        // desktop `on_rgba` always calls first, so it is not recorded a second time here.
         // If the current rgba is not fetched by flutter, i.e., is valid.
         // We give up sending a new event to flutter.
         let mut rgba_write_lock = self.display_rgbas.write().unwrap();

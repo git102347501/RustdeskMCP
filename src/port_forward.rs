@@ -71,7 +71,7 @@ pub async fn listen(
         feature = "flutter",
         not(any(target_os = "android", target_os = "ios"))
     ))]
-    crate::agent_bridge::record_port_forward_listening(&id, port);
+    let agent_generation = crate::agent_bridge::record_port_forward_listening(&id, port);
     let is_rdp = port == 0;
     if is_rdp {
         run_rdp(addr.port());
@@ -81,11 +81,11 @@ pub async fn listen(
         tokio::select! {
             Ok((forward, addr)) = listener.accept() => {
                 log::info!("new connection from {:?}", addr);
-                lc.write().unwrap().port_forward = (remote_host.clone(), remote_port);
                 let id = id.clone();
                 let password = password.clone();
                 let mut forward = Framed::new(forward, BytesCodec::new());
-                match connect_and_login(&id, &password, &mut ui_receiver, interface.clone(), &mut forward, key, token, is_rdp).await {
+                let target = (remote_host.clone(), remote_port);
+                match connect_and_login(&id, &password, &mut ui_receiver, interface.clone(), &mut forward, key, token, is_rdp, &lc, &target).await {
                     Ok(ConnectResult::Connected(stream)) => {
                         let interface = interface.clone();
                         tokio::spawn(async move {
@@ -123,7 +123,7 @@ pub async fn listen(
         feature = "flutter",
         not(any(target_os = "android", target_os = "ios"))
     ))]
-    crate::agent_bridge::record_port_forward_stopped(&id, port);
+    crate::agent_bridge::record_port_forward_stopped(&id, port, agent_generation);
     Ok(())
 }
 
@@ -142,14 +142,28 @@ async fn connect_and_login(
     key: &str,
     token: &str,
     is_rdp: bool,
+    lc: &Arc<RwLock<LoginConfigHandler>>,
+    target: &(String, i32),
 ) -> ResultType<ConnectResult> {
     let conn_type = if is_rdp {
         ConnType::RDP
     } else {
         ConnType::PORT_FORWARD
     };
-    let ((mut stream, direct, _pk, _kcp, _stream_type), (feedback, rendezvous_server)) =
-        Client::start(id, key, token, conn_type, interface.clone()).await?;
+    // Keep the UI channel responsive while the rendezvous/handshake is in flight so that
+    // removing the rule (or closing the session) aborts the attempt immediately.
+    let start = Client::start(id, key, token, conn_type, interface.clone());
+    tokio::pin!(start);
+    let ((mut stream, direct, _pk, _kcp, _stream_type), (feedback, rendezvous_server)) = loop {
+        tokio::select! {
+            res = &mut start => break res?,
+            d = ui_receiver.recv() => {
+                if let Some(Data::Close) | None = d {
+                    return Ok(ConnectResult::Closed);
+                }
+            }
+        }
+    };
     interface.update_direct(Some(direct));
     let mut buffer = Vec::new();
     let mut received = false;
@@ -170,6 +184,12 @@ async fn connect_and_login(
                     let msg_in = Message::parse_from_bytes(&bytes)?;
                     match msg_in.union {
                         Some(message::Union::Hash(hash)) => {
+                            // All listeners of a session share `lc`. Set this connection's
+                            // target right before the login message is built; the io loop runs
+                            // on a current-thread runtime and `handle_hash` builds the login
+                            // request before its first await, so no other listener can
+                            // interleave and redirect this tunnel.
+                            lc.write().unwrap().port_forward = target.clone();
                             interface.handle_hash(password, hash, &mut stream).await;
                         }
                         Some(message::Union::LoginResponse(lr)) => match lr.union {
@@ -203,6 +223,7 @@ async fn connect_and_login(
                         return Ok(ConnectResult::Closed);
                     }
                     Some(Data::Login((os_username, os_password, password, remember))) => {
+                        lc.write().unwrap().port_forward = target.clone();
                         interface.handle_login_from_ui(os_username, os_password, password, remember, &mut stream).await;
                     }
                     Some(Data::Message(msg)) => {

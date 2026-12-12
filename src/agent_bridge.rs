@@ -13,7 +13,7 @@ use crate::{
 use encoding_rs::GBK;
 use hbb_common::{
     base64::{engine::general_purpose::STANDARD, Engine as _},
-    config::LocalConfig,
+    config::{LocalConfig, PeerConfig},
     log,
     message_proto::{
         terminal_response, Clipboard, ClipboardFormat, ControlKey, FileEntry, FileType, KeyEvent,
@@ -30,8 +30,8 @@ use std::{
     path::{Path, PathBuf},
     str::FromStr,
     sync::{
-        atomic::{AtomicI32, AtomicU64, Ordering},
-        Mutex, Once, OnceLock,
+        atomic::{AtomicI32, AtomicU64, AtomicUsize, Ordering},
+        Arc, Mutex, MutexGuard, Once, OnceLock,
     },
     time::{Duration, Instant, SystemTime, UNIX_EPOCH},
 };
@@ -51,14 +51,34 @@ const FILE_EMPTY_DIRS_WAIT_TIMEOUT: Duration = Duration::from_secs(5);
 const FILE_CREATE_DIR_WAIT_TIMEOUT: Duration = Duration::from_secs(15);
 const FILE_TRANSFER_DEFAULT_TIMEOUT_SECS: u32 = 300;
 const FILE_TRANSFER_MAX_TIMEOUT_SECS: u32 = 3600;
+const MCP_TOKEN_ENV: &str = "RUSTDESK_MCP_TOKEN";
+const MCP_HTTP_MAX_BODY_BYTES: usize = 8 * 1024 * 1024;
+const MCP_HTTP_MAX_HEADER_LINE_BYTES: u64 = 16 * 1024;
+const MCP_HTTP_MAX_HEADERS: usize = 100;
+const MCP_HTTP_MAX_CLIENTS: usize = 32;
+const MCP_HTTP_IO_TIMEOUT: Duration = Duration::from_secs(30);
+const TERMINAL_CACHE_MAX_BYTES: usize = 262_144;
+const TERMINAL_EXEC_START_TIMEOUT: Duration = Duration::from_secs(15);
+const TERMINAL_EXEC_MAX_COLLECT_BYTES: usize = 4 * 1024 * 1024;
+const FILE_JOB_ID_MIN: i32 = 100_000_000;
+const FILE_TRANSFER_JOBS_MAX: usize = 256;
+const CLIPBOARD_MAX_BYTES: usize = 4 * 1024 * 1024;
+const MOUSE_SCROLL_MAX_NOTCHES: i32 = 100;
 
 static START_MCP_SERVER: Once = Once::new();
 static DESKTOP_SESSION_REGISTRY: OnceLock<Mutex<HashMap<String, DesktopSessionHandle>>> =
     OnceLock::new();
 static FRAME_CACHE: OnceLock<Mutex<HashMap<(SessionID, usize), CachedFrame>>> = OnceLock::new();
 static LOCKED_REMOTE_INPUT_PEERS: OnceLock<Mutex<HashSet<String>>> = OnceLock::new();
-static TERMINAL_CACHE: OnceLock<Mutex<HashMap<(SessionID, i32), String>>> = OnceLock::new();
-static FILE_JOB_ID_COUNTER: AtomicI32 = AtomicI32::new(100_000_000);
+static TERMINAL_CACHE: OnceLock<Mutex<HashMap<(SessionID, i32), TerminalBuffer>>> =
+    OnceLock::new();
+static TERMINAL_EXEC_BUSY: OnceLock<Mutex<HashSet<(SessionID, i32)>>> = OnceLock::new();
+static PENDING_TERMINAL_OPENS: OnceLock<Mutex<HashMap<SessionID, (i32, u32, u32)>>> =
+    OnceLock::new();
+static FILE_DIR_QUERY_LOCKS: OnceLock<Mutex<HashMap<SessionID, Arc<Mutex<()>>>>> =
+    OnceLock::new();
+static ACTIVE_HTTP_CLIENTS: AtomicUsize = AtomicUsize::new(0);
+static FILE_JOB_ID_COUNTER: AtomicI32 = AtomicI32::new(FILE_JOB_ID_MIN);
 static FILE_EVENT_SEQ: AtomicU64 = AtomicU64::new(1);
 static FILE_DIR_CACHE: OnceLock<Mutex<HashMap<SessionID, CachedRemoteDir>>> = OnceLock::new();
 static FILE_EMPTY_DIRS_CACHE: OnceLock<Mutex<HashMap<SessionID, CachedEmptyDirs>>> =
@@ -92,14 +112,31 @@ fn serve_http() -> io::Result<()> {
     log::info!("RustDesk MCP HTTP listening on http://{MCP_LISTEN_ADDR}{MCP_HTTP_PATH}");
     for stream in listener.incoming() {
         match stream {
-            Ok(stream) => {
-                let _ = std::thread::Builder::new()
+            Ok(mut stream) => {
+                let _ = stream.set_read_timeout(Some(MCP_HTTP_IO_TIMEOUT));
+                let _ = stream.set_write_timeout(Some(MCP_HTTP_IO_TIMEOUT));
+                let Some(slot) = HttpClientSlot::acquire() else {
+                    let _ = write_http_response(
+                        &mut stream,
+                        HttpResponse::text(
+                            503,
+                            "Service Unavailable",
+                            "Too many concurrent RustDesk MCP requests",
+                        ),
+                    );
+                    continue;
+                };
+                let spawned = std::thread::Builder::new()
                     .name("rustdesk-mcp-http-client".to_string())
                     .spawn(move || {
+                        let _slot = slot;
                         if let Err(error) = handle_http_client(stream) {
                             log::warn!("RustDesk MCP HTTP client ended with error: {error}");
                         }
                     });
+                if let Err(error) = spawned {
+                    log::warn!("RustDesk MCP failed to spawn HTTP client thread: {error}");
+                }
             }
             Err(error) => log::warn!("RustDesk MCP accept failed: {error}"),
         }
@@ -107,16 +144,139 @@ fn serve_http() -> io::Result<()> {
     Ok(())
 }
 
+/// Bounds the number of concurrently served MCP HTTP connections.
+struct HttpClientSlot;
+
+impl HttpClientSlot {
+    fn acquire() -> Option<Self> {
+        let previous = ACTIVE_HTTP_CLIENTS.fetch_add(1, Ordering::SeqCst);
+        if previous >= MCP_HTTP_MAX_CLIENTS {
+            ACTIVE_HTTP_CLIENTS.fetch_sub(1, Ordering::SeqCst);
+            return None;
+        }
+        Some(Self)
+    }
+}
+
+impl Drop for HttpClientSlot {
+    fn drop(&mut self) {
+        ACTIVE_HTTP_CLIENTS.fetch_sub(1, Ordering::SeqCst);
+    }
+}
+
 fn handle_http_client(mut stream: TcpStream) -> io::Result<()> {
-    let request = match read_http_request(&stream)? {
-        Some(request) => request,
-        None => return Ok(()),
+    let request = match read_http_request(&stream) {
+        Ok(Some(request)) => request,
+        Ok(None) => return Ok(()),
+        Err(error) if error.kind() == io::ErrorKind::InvalidData => {
+            return write_http_response(
+                &mut stream,
+                HttpResponse::text(400, "Bad Request", error.to_string()),
+            );
+        }
+        Err(error) => return Err(error),
     };
     let response = route_http_request(request);
     write_http_response(&mut stream, response)
 }
 
+fn header_value<'a>(request: &'a HttpRequest, name: &str) -> Option<&'a str> {
+    request.headers.get(name).map(|value| value.as_str())
+}
+
+/// Accepts only loopback `Host` headers (with an optional port) so that DNS-rebinding
+/// pages cannot reach the local MCP endpoint through an attacker-controlled hostname.
+fn is_loopback_host(host: &str) -> bool {
+    let host = host.trim();
+    let name = if let Some(rest) = host.strip_prefix('[') {
+        let Some((inner, tail)) = rest.split_once(']') else {
+            return false;
+        };
+        if !tail.is_empty() {
+            let Some(port) = tail.strip_prefix(':') else {
+                return false;
+            };
+            if port.is_empty() || !port.chars().all(|ch| ch.is_ascii_digit()) {
+                return false;
+            }
+        }
+        inner
+    } else {
+        match host.rsplit_once(':') {
+            Some((name, port)) => {
+                if port.is_empty() || !port.chars().all(|ch| ch.is_ascii_digit()) {
+                    return false;
+                }
+                name
+            }
+            None => host,
+        }
+    };
+    name.eq_ignore_ascii_case("localhost") || name == "127.0.0.1" || name == "::1"
+}
+
+fn constant_time_eq(left: &[u8], right: &[u8]) -> bool {
+    if left.len() != right.len() {
+        return false;
+    }
+    left.iter()
+        .zip(right.iter())
+        .fold(0u8, |acc, (a, b)| acc | (a ^ b))
+        == 0
+}
+
+/// Optional shared-secret check. Only enforced when `RUSTDESK_MCP_TOKEN` is set and non-empty,
+/// so local MCP clients that do not send an Authorization header keep working by default.
+fn is_authorized_request(request: &HttpRequest) -> bool {
+    let expected = std::env::var(MCP_TOKEN_ENV).unwrap_or_default();
+    let expected = expected.trim();
+    if expected.is_empty() {
+        return true;
+    }
+    let Some(value) = header_value(request, "authorization") else {
+        return false;
+    };
+    let value = value.trim();
+    let token = match (value.get(..7), value.get(7..)) {
+        (Some(prefix), Some(rest)) if prefix.eq_ignore_ascii_case("bearer ") => rest.trim(),
+        _ => return false,
+    };
+    constant_time_eq(token.as_bytes(), expected.as_bytes())
+}
+
 fn route_http_request(request: HttpRequest) -> HttpResponse {
+    // Browsers always attach `Origin` to cross-origin requests (including no-cors POSTs
+    // and CORS preflights). Native MCP clients never do, so reject any request carrying it.
+    if request.headers.contains_key("origin") {
+        return HttpResponse::text(
+            403,
+            "Forbidden",
+            "Cross-origin requests to the RustDesk MCP endpoint are not allowed",
+        );
+    }
+    if let Some(host) = header_value(&request, "host") {
+        if !is_loopback_host(host) {
+            return HttpResponse::text(
+                403,
+                "Forbidden",
+                "The RustDesk MCP endpoint only accepts loopback Host headers",
+            );
+        }
+    }
+    if request.body_too_large {
+        return HttpResponse::text(
+            413,
+            "Payload Too Large",
+            format!("Request body exceeds {MCP_HTTP_MAX_BODY_BYTES} bytes"),
+        );
+    }
+    if !is_authorized_request(&request) {
+        let mut response = HttpResponse::text(401, "Unauthorized", "Missing or invalid bearer token");
+        response
+            .headers
+            .push(("WWW-Authenticate".to_string(), "Bearer".to_string()));
+        return response;
+    }
     let path = request.path.split('?').next().unwrap_or_default();
     if request.method == "OPTIONS" {
         return HttpResponse::empty(204, "No Content");
@@ -556,7 +716,7 @@ fn tools_list() -> Value {
             ),
             tool_def(
                 "terminal_exec",
-                "Execute a command in an open RustDesk terminal session and wait for completion, returning captured output between unique markers.",
+                "Execute a non-interactive command in an open RustDesk terminal session and wait for completion, returning the captured output and (for cmd.exe / POSIX shells) the exit code. Commands that read from stdin or prompt for input will time out. Only one terminal_exec may run per terminal at a time.",
                 json!({
                     "type": "object",
                     "properties": {
@@ -572,13 +732,13 @@ fn tools_list() -> Value {
             ),
             tool_def(
                 "mouse_scroll",
-                "Scroll the remote mouse wheel on a desktop session. Positive deltaY scrolls up, negative deltaY scrolls down.",
+                "Scroll the remote mouse wheel on a desktop session. deltaY/deltaX are wheel notches (one notch = one wheel click, clamped to -100..100); positive deltaY scrolls up, negative deltaY scrolls down. Provide both x and y to move the pointer first.",
                 json!({
                     "type": "object",
                     "properties": {
                         "session": { "type": "string" },
-                        "deltaY": { "type": "integer" },
-                        "deltaX": { "type": "integer" },
+                        "deltaY": { "type": "integer", "minimum": -100, "maximum": 100 },
+                        "deltaX": { "type": "integer", "minimum": -100, "maximum": 100 },
                         "x": { "type": "integer", "minimum": 0 },
                         "y": { "type": "integer", "minimum": 0 }
                     },
@@ -606,7 +766,7 @@ fn tools_list() -> Value {
             ),
             tool_def(
                 "delete_remote_path",
-                "Delete a remote file or directory (set recursive=true for directories) on an open RustDesk file transfer session.",
+                "Delete a remote file or directory on an open RustDesk file transfer session. recursive=false deletes a file or an empty directory; recursive=true deletes a directory and everything below it.",
                 json!({
                     "type": "object",
                     "properties": {
@@ -620,7 +780,7 @@ fn tools_list() -> Value {
             ),
             tool_def(
                 "rename_remote_path",
-                "Rename a remote file or directory on an open RustDesk file transfer session.",
+                "Rename a remote file or directory on an open RustDesk file transfer session. newName is the new entry name inside the same parent directory.",
                 json!({
                     "type": "object",
                     "properties": {
@@ -672,7 +832,7 @@ fn tools_list() -> Value {
             ),
             tool_def(
                 "elevate_session",
-                "Request elevation (UAC / administrator privileges) on a remote desktop session. Omit username/password for direct elevation.",
+                "Request elevation (UAC / administrator privileges) on a remote desktop session. Provide both username and password for logon elevation, or omit both for direct elevation.",
                 json!({
                     "type": "object",
                     "properties": {
@@ -1113,6 +1273,7 @@ fn input_password(session_handle: &str, password: &str) -> Result<Value, String>
     ensure_mcp_enabled()?;
     let session_id = resolve_actual_session_any(session_handle)?;
     let session = any_session(session_handle)?;
+    let conn_type = session.lc.read().unwrap().conn_type;
     session.queue_password(password.to_string());
     if session.has_login_challenge() {
         flutter_ffi::session_login(
@@ -1123,7 +1284,19 @@ fn input_password(session_handle: &str, password: &str) -> Result<Value, String>
             false,
         );
     }
+    if conn_type == ConnType::PORT_FORWARD {
+        // Port forward sessions only authenticate when a local TCP connection is accepted.
+        let snapshot = session_snapshot(session_id);
+        return Ok(json!({
+            "success": true,
+            "session": session_handle,
+            "actualSession": session_id.to_string(),
+            "connected": snapshot.as_ref().map(|snapshot| snapshot.peer_ready).unwrap_or(false),
+            "note": "Port forward sessions authenticate when a local connection is accepted; the password is used for the next forwarded connection."
+        }));
+    }
     let connected = wait_for_session_ready(session_id, SESSION_READY_TIMEOUT);
+    let terminal_opened = connected && flush_pending_terminal_open(session_id);
     let snapshot = session_snapshot(session_id);
 
     Ok(json!({
@@ -1131,6 +1304,7 @@ fn input_password(session_handle: &str, password: &str) -> Result<Value, String>
         "session": session_handle,
         "actualSession": session_id.to_string(),
         "connected": connected,
+        "terminalOpened": terminal_opened,
         "display": snapshot.as_ref().map(|snapshot| snapshot.display).unwrap_or_default(),
         "displays": snapshot
             .as_ref()
@@ -1152,12 +1326,28 @@ fn open_terminal_session(peer_id: &str, rows: u32, cols: u32) -> Result<Value, S
         .ok_or_else(|| format!("RustDesk did not open a terminal session for '{peer_id}'"))?;
 
     let terminal_id = 1;
-    clear_terminal_output(snapshot.session_id, terminal_id);
-    flutter_ffi::session_open_terminal(snapshot.session_id, terminal_id, rows.max(10), cols.max(20));
+    let rows = rows.max(10);
+    let cols = cols.max(20);
     let session_handle = new_session_handle(peer_id, ConnType::TERMINAL, Some(snapshot.session_id));
     let needs_password = flutter_ffi::session_get_remember(snapshot.session_id)
         .map(|remember| !remember)
         .unwrap_or(true);
+    clear_terminal_output(snapshot.session_id, terminal_id);
+    // `OpenTerminal` is dropped by the peer until the connection is authenticated, so only
+    // send it once the session is ready; otherwise defer it until input_password/input_2fa.
+    let ready_timeout = if needs_password {
+        Duration::from_secs(3)
+    } else {
+        SESSION_READY_TIMEOUT
+    };
+    let terminal_opened = if wait_for_session_ready(snapshot.session_id, ready_timeout) {
+        flutter_ffi::session_open_terminal(snapshot.session_id, terminal_id, rows, cols);
+        true
+    } else {
+        let pending = PENDING_TERMINAL_OPENS.get_or_init(|| Mutex::new(HashMap::new()));
+        lock_or_recover(pending).insert(snapshot.session_id, (terminal_id, rows, cols));
+        false
+    };
 
     Ok(json!({
         "success": true,
@@ -1165,15 +1355,48 @@ fn open_terminal_session(peer_id: &str, rows: u32, cols: u32) -> Result<Value, S
         "actualSession": snapshot.session_id.to_string(),
         "peerId": peer_id,
         "terminalId": terminal_id,
-        "needsPassword": needs_password,
-        "rows": rows.max(10),
-        "cols": cols.max(20)
+        "connected": terminal_opened,
+        "terminalOpened": terminal_opened,
+        "needsPassword": needs_password && !terminal_opened,
+        "rows": rows,
+        "cols": cols
     }))
+}
+
+/// Opens a terminal that was requested before the session finished authenticating.
+fn flush_pending_terminal_open(session_id: SessionID) -> bool {
+    let Some(pending) = PENDING_TERMINAL_OPENS.get() else {
+        return false;
+    };
+    let entry = lock_or_recover(pending).remove(&session_id);
+    match entry {
+        Some((terminal_id, rows, cols)) => {
+            flutter_ffi::session_open_terminal(session_id, terminal_id, rows, cols);
+            true
+        }
+        None => false,
+    }
+}
+
+/// Sends a deferred `OpenTerminal` once the session has become ready on its own (e.g. a
+/// remembered password that took longer than the initial wait).
+fn open_pending_terminal_if_ready(session_id: SessionID) {
+    let has_pending = PENDING_TERMINAL_OPENS
+        .get()
+        .map(|pending| lock_or_recover(pending).contains_key(&session_id))
+        .unwrap_or(false);
+    if has_pending
+        && wait_for_session_ready(session_id, Duration::from_secs(1))
+        && flush_pending_terminal_open(session_id)
+    {
+        std::thread::sleep(Duration::from_millis(500));
+    }
 }
 
 fn terminal_input(session_handle: &str, terminal_id: i32, data: &str) -> Result<Value, String> {
     ensure_mcp_enabled()?;
     let session_id = resolve_actual_terminal_session_id(session_handle)?;
+    open_pending_terminal_if_ready(session_id);
     let session = flutter::sessions::get_session_by_session_id(&session_id)
         .ok_or_else(|| format!("unknown terminal session '{session_handle}'"))?;
     let (data, submit) = normalize_terminal_input(session.peer_platform(), data);
@@ -1220,9 +1443,7 @@ fn terminal_output(session_handle: &str, terminal_id: i32, limit: usize) -> Resu
 fn lock_remote_user_input(session_handle: &str) -> Result<Value, String> {
     ensure_mcp_enabled()?;
     let session_id = resolve_actual_session_id(session_handle)?;
-    let state = desktop_session_registry()
-        .lock()
-        .unwrap()
+    let state = lock_or_recover(desktop_session_registry())
         .get(session_handle)
         .cloned()
         .ok_or_else(|| format!("unknown desktop session '{session_handle}'"))?;
@@ -1239,9 +1460,7 @@ fn lock_remote_user_input(session_handle: &str) -> Result<Value, String> {
 fn unlock_remote_user_input(session_handle: &str) -> Result<Value, String> {
     ensure_mcp_enabled()?;
     let session_id = resolve_actual_session_id(session_handle)?;
-    let state = desktop_session_registry()
-        .lock()
-        .unwrap()
+    let state = lock_or_recover(desktop_session_registry())
         .get(session_handle)
         .cloned()
         .ok_or_else(|| format!("unknown desktop session '{session_handle}'"))?;
@@ -1542,8 +1761,20 @@ fn new_session_handle(
     conn_type: ConnType,
     actual_session: Option<SessionID>,
 ) -> String {
+    let mut registry = lock_or_recover(desktop_session_registry());
+    // Reuse the handle already minted for this exact session so repeated open_* calls do not
+    // grow the registry without bound.
+    if actual_session.is_some() {
+        if let Some((handle, _)) = registry.iter().find(|(_, entry)| {
+            entry.peer_id == peer_id
+                && entry.conn_type == conn_type
+                && entry.last_actual_session == actual_session
+        }) {
+            return handle.clone();
+        }
+    }
     let handle = SessionID::new_v4().to_string();
-    desktop_session_registry().lock().unwrap().insert(
+    registry.insert(
         handle.clone(),
         DesktopSessionHandle {
             peer_id: peer_id.to_string(),
@@ -1563,9 +1794,7 @@ fn resolve_actual_session_id(session_handle: &str) -> Result<SessionID, String> 
         }
     }
 
-    let state = desktop_session_registry()
-        .lock()
-        .unwrap()
+    let state = lock_or_recover(desktop_session_registry())
         .get(session_handle)
         .cloned()
         .ok_or_else(|| format!("unknown desktop session '{session_handle}'"))?;
@@ -1574,9 +1803,7 @@ fn resolve_actual_session_id(session_handle: &str) -> Result<SessionID, String> 
         let current_session_id = flutter::get_cur_session_id();
         if let Some(session) = flutter::sessions::get_session_by_session_id(&current_session_id) {
             if session.lc.read().unwrap().conn_type == ConnType::DEFAULT_CONN {
-                desktop_session_registry()
-                    .lock()
-                    .unwrap()
+                lock_or_recover(desktop_session_registry())
                     .entry(session_handle.to_string())
                     .and_modify(|entry| entry.last_actual_session = Some(current_session_id));
                 return Ok(current_session_id);
@@ -1585,9 +1812,7 @@ fn resolve_actual_session_id(session_handle: &str) -> Result<SessionID, String> 
     }
 
     if let Some(snapshot) = latest_desktop_session(&state.peer_id) {
-        desktop_session_registry()
-            .lock()
-            .unwrap()
+        lock_or_recover(desktop_session_registry())
             .entry(session_handle.to_string())
             .and_modify(|entry| entry.last_actual_session = Some(snapshot.session_id));
         return Ok(snapshot.session_id);
@@ -1608,26 +1833,20 @@ fn resolve_actual_session_id(session_handle: &str) -> Result<SessionID, String> 
                 session_handle, state.peer_id
             )
         })?;
-    desktop_session_registry()
-        .lock()
-        .unwrap()
+    lock_or_recover(desktop_session_registry())
         .entry(session_handle.to_string())
         .and_modify(|entry| entry.last_actual_session = Some(snapshot.session_id));
     Ok(snapshot.session_id)
 }
 
 fn resolve_actual_terminal_session_id(session_handle: &str) -> Result<SessionID, String> {
-    let state = desktop_session_registry()
-        .lock()
-        .unwrap()
+    let state = lock_or_recover(desktop_session_registry())
         .get(session_handle)
         .cloned()
         .ok_or_else(|| format!("unknown terminal session '{session_handle}'"))?;
 
     if let Some(snapshot) = latest_terminal_session(&state.peer_id) {
-        desktop_session_registry()
-            .lock()
-            .unwrap()
+        lock_or_recover(desktop_session_registry())
             .entry(session_handle.to_string())
             .and_modify(|entry| entry.last_actual_session = Some(snapshot.session_id));
         return Ok(snapshot.session_id);
@@ -1648,9 +1867,7 @@ fn resolve_actual_terminal_session_id(session_handle: &str) -> Result<SessionID,
 }
 
 fn resolve_actual_session_any(session_handle: &str) -> Result<SessionID, String> {
-    let state = desktop_session_registry()
-        .lock()
-        .unwrap()
+    let state = lock_or_recover(desktop_session_registry())
         .get(session_handle)
         .cloned()
         .ok_or_else(|| format!("unknown session '{session_handle}'"))?;
@@ -1735,7 +1952,7 @@ fn wait_for_session_ready(session_id: SessionID, timeout: Duration) -> bool {
                 ConnType::DEFAULT_CONN => snapshot.width > 0 && snapshot.height > 0,
                 ConnType::FILE_TRANSFER => snapshot.peer_ready || has_cached_remote_dir(session_id),
                 ConnType::TERMINAL => snapshot.peer_ready,
-                ConnType::PORT_FORWARD => true,
+                ConnType::PORT_FORWARD => snapshot.peer_ready,
                 _ => snapshot.peer_ready || (snapshot.width > 0 && snapshot.height > 0),
             };
             if ready {
@@ -2096,10 +2313,23 @@ fn char_rdev_key(ch: char) -> Option<rdev::Key> {
     }
 }
 
+fn read_limited_line<R: BufRead>(reader: &mut R, line: &mut String) -> io::Result<usize> {
+    let read = reader
+        .take(MCP_HTTP_MAX_HEADER_LINE_BYTES)
+        .read_line(line)?;
+    if read as u64 >= MCP_HTTP_MAX_HEADER_LINE_BYTES && !line.ends_with('\n') {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            "HTTP header line is too long",
+        ));
+    }
+    Ok(read)
+}
+
 fn read_http_request(stream: &TcpStream) -> io::Result<Option<HttpRequest>> {
     let mut reader = BufReader::new(stream.try_clone()?);
     let mut request_line = String::new();
-    if reader.read_line(&mut request_line)? == 0 {
+    if read_limited_line(&mut reader, &mut request_line)? == 0 {
         return Ok(None);
     }
     let request_line = request_line.trim_end_matches(['\r', '\n']);
@@ -2113,9 +2343,10 @@ fn read_http_request(stream: &TcpStream) -> io::Result<Option<HttpRequest>> {
 
     let mut headers = HashMap::new();
     let mut content_length = 0usize;
+    let mut header_count = 0usize;
     loop {
         let mut line = String::new();
-        let read = reader.read_line(&mut line)?;
+        let read = read_limited_line(&mut reader, &mut line)?;
         if read == 0 {
             break;
         }
@@ -2123,14 +2354,33 @@ fn read_http_request(stream: &TcpStream) -> io::Result<Option<HttpRequest>> {
         if trimmed.is_empty() {
             break;
         }
+        header_count += 1;
+        if header_count > MCP_HTTP_MAX_HEADERS {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                "too many HTTP headers",
+            ));
+        }
         if let Some((name, value)) = trimmed.split_once(':') {
             let key = name.trim().to_ascii_lowercase();
             let value = value.trim().to_string();
             if key == "content-length" {
-                content_length = value.parse::<usize>().unwrap_or_default();
+                content_length = value.parse::<usize>().map_err(|_| {
+                    io::Error::new(io::ErrorKind::InvalidData, "invalid Content-Length header")
+                })?;
             }
             headers.insert(key, value);
         }
+    }
+
+    if content_length > MCP_HTTP_MAX_BODY_BYTES {
+        return Ok(Some(HttpRequest {
+            method,
+            path,
+            headers,
+            body: Vec::new(),
+            body_too_large: true,
+        }));
     }
 
     let mut body = vec![0; content_length];
@@ -2143,6 +2393,7 @@ fn read_http_request(stream: &TcpStream) -> io::Result<Option<HttpRequest>> {
         path,
         headers,
         body,
+        body_too_large: false,
     }))
 }
 
@@ -2150,18 +2401,6 @@ fn write_http_response(stream: &mut TcpStream, response: HttpResponse) -> io::Re
     let mut headers = vec![
         ("Connection".to_string(), "close".to_string()),
         ("Content-Length".to_string(), response.body.len().to_string()),
-        (
-            "Access-Control-Allow-Origin".to_string(),
-            "*".to_string(),
-        ),
-        (
-            "Access-Control-Allow-Headers".to_string(),
-            "Content-Type, Accept, MCP-Protocol-Version".to_string(),
-        ),
-        (
-            "Access-Control-Allow-Methods".to_string(),
-            "POST, GET, OPTIONS".to_string(),
-        ),
         (
             "MCP-Protocol-Version".to_string(),
             MCP_PROTOCOL_VERSION.to_string(),
@@ -2190,6 +2429,7 @@ struct HttpRequest {
     path: String,
     headers: HashMap<String, String>,
     body: Vec<u8>,
+    body_too_large: bool,
 }
 
 struct HttpResponse {
@@ -2270,22 +2510,87 @@ pub fn clear_local_input_lock_for_peer(peer_id: &str) {
     set_local_input_lock_for_peer(peer_id, false);
 }
 
+/// Drops every MCP cache keyed by a UI session id. Called when the session is closed so
+/// long-running clients do not accumulate frames, terminal output or finished jobs.
+pub fn purge_session_caches(session_id: SessionID) {
+    if let Some(cache) = FRAME_CACHE.get() {
+        lock_or_recover(cache).retain(|(sid, _), _| *sid != session_id);
+    }
+    if let Some(cache) = TERMINAL_CACHE.get() {
+        lock_or_recover(cache).retain(|(sid, _), _| *sid != session_id);
+    }
+    if let Some(cache) = FILE_DIR_CACHE.get() {
+        lock_or_recover(cache).remove(&session_id);
+    }
+    if let Some(cache) = FILE_EMPTY_DIRS_CACHE.get() {
+        lock_or_recover(cache).remove(&session_id);
+    }
+    if let Some(cache) = FILE_TRANSFER_JOBS.get() {
+        lock_or_recover(cache).retain(|(sid, _), _| *sid != session_id);
+    }
+    if let Some(cache) = PENDING_TERMINAL_OPENS.get() {
+        lock_or_recover(cache).remove(&session_id);
+    }
+    if let Some(cache) = FILE_DIR_QUERY_LOCKS.get() {
+        lock_or_recover(cache).remove(&session_id);
+    }
+}
+
+/// Drops peer-keyed MCP caches once the last session of `conn_type` for the peer is gone.
+pub fn purge_peer_caches(peer_id: &str, conn_type: ConnType) {
+    match conn_type {
+        ConnType::DEFAULT_CONN => {
+            if let Some(cache) = REMOTE_CLIPBOARD_CACHE.get() {
+                lock_or_recover(cache).remove(peer_id);
+            }
+        }
+        ConnType::PORT_FORWARD | ConnType::RDP => {
+            if let Some(cache) = PORT_FORWARD_STATES.get() {
+                lock_or_recover(cache).retain(|(pid, _), _| pid != peer_id);
+            }
+        }
+        _ => {}
+    }
+}
+
 pub fn record_terminal_response(session_ids: &[SessionID], response: &TerminalResponse) {
+    if session_ids.is_empty() || !mcp_enabled() {
+        return;
+    }
     let Some((terminal_id, text)) = terminal_response_text(response) else {
         return;
     };
     let cache = TERMINAL_CACHE.get_or_init(|| Mutex::new(HashMap::new()));
-    let Ok(mut cache) = cache.lock() else {
-        return;
-    };
+    let mut cache = lock_or_recover(cache);
     for session_id in session_ids {
         let entry = cache.entry((*session_id, terminal_id)).or_default();
-        entry.push_str(&text);
-        if entry.len() > 262_144 {
-            let keep_from = entry.len() - 262_144;
-            *entry = entry[keep_from..].to_string();
-        }
+        entry.text.push_str(&text);
+        trim_terminal_buffer(entry);
     }
+}
+
+/// Rolling per-terminal output buffer. `base` is the absolute stream offset (in bytes) of
+/// `text[0]`, so readers can track their own position across truncation and clears.
+#[derive(Debug, Default, Clone)]
+struct TerminalBuffer {
+    base: u64,
+    text: String,
+}
+
+fn trim_terminal_buffer(buffer: &mut TerminalBuffer) {
+    if buffer.text.len() <= TERMINAL_CACHE_MAX_BYTES {
+        return;
+    }
+    let mut keep_from = buffer.text.len() - TERMINAL_CACHE_MAX_BYTES;
+    while keep_from < buffer.text.len() && !buffer.text.is_char_boundary(keep_from) {
+        keep_from += 1;
+    }
+    buffer.text.drain(..keep_from);
+    buffer.base = buffer.base.saturating_add(keep_from as u64);
+}
+
+fn lock_or_recover<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
+    mutex.lock().unwrap_or_else(|error| error.into_inner())
 }
 
 fn terminal_response_text(response: &TerminalResponse) -> Option<(i32, String)> {
@@ -2323,8 +2628,12 @@ fn terminal_response_text(response: &TerminalResponse) -> Option<(i32, String)> 
 fn cached_terminal_output(session_id: SessionID, terminal_id: i32, limit: usize) -> String {
     let output = TERMINAL_CACHE
         .get()
-        .and_then(|cache| cache.lock().ok())
-        .and_then(|cache| cache.get(&(session_id, terminal_id)).cloned())
+        .map(|cache| {
+            lock_or_recover(cache)
+                .get(&(session_id, terminal_id))
+                .map(|buffer| buffer.text.clone())
+                .unwrap_or_default()
+        })
         .unwrap_or_default();
     let char_len = output.chars().count();
     if char_len <= limit {
@@ -2337,10 +2646,54 @@ fn cached_terminal_output(session_id: SessionID, terminal_id: i32, limit: usize)
     }
 }
 
+/// Absolute stream offset just past the last cached byte for a terminal.
+fn terminal_output_end(session_id: SessionID, terminal_id: i32) -> u64 {
+    TERMINAL_CACHE
+        .get()
+        .and_then(|cache| {
+            lock_or_recover(cache)
+                .get(&(session_id, terminal_id))
+                .map(|buffer| buffer.base.saturating_add(buffer.text.len() as u64))
+        })
+        .unwrap_or(0)
+}
+
+/// Returns the terminal output appended since the absolute offset `from`, the new end offset,
+/// and whether some output between `from` and the returned text was already evicted.
+fn terminal_output_since(session_id: SessionID, terminal_id: i32, from: u64) -> (String, u64, bool) {
+    let Some(cache) = TERMINAL_CACHE.get() else {
+        return (String::new(), from, false);
+    };
+    let cache = lock_or_recover(cache);
+    let Some(buffer) = cache.get(&(session_id, terminal_id)) else {
+        return (String::new(), from, false);
+    };
+    let end = buffer.base.saturating_add(buffer.text.len() as u64);
+    if from == end {
+        return (String::new(), end, false);
+    }
+    if from > end {
+        // The buffer was reset (e.g. the session was purged and re-created).
+        return (buffer.text.clone(), end, true);
+    }
+    if from < buffer.base {
+        return (buffer.text.clone(), end, true);
+    }
+    let mut offset = usize::try_from(from - buffer.base).unwrap_or(buffer.text.len());
+    while offset < buffer.text.len() && !buffer.text.is_char_boundary(offset) {
+        offset += 1;
+    }
+    let text = buffer.text.get(offset..).unwrap_or_default().to_string();
+    (text, end, false)
+}
+
 fn clear_terminal_output(session_id: SessionID, terminal_id: i32) {
     let cache = TERMINAL_CACHE.get_or_init(|| Mutex::new(HashMap::new()));
-    if let Ok(mut cache) = cache.lock() {
-        cache.remove(&(session_id, terminal_id));
+    let mut cache = lock_or_recover(cache);
+    if let Some(buffer) = cache.get_mut(&(session_id, terminal_id)) {
+        // Keep the entry so absolute offsets stay monotonic for concurrent readers.
+        buffer.base = buffer.base.saturating_add(buffer.text.len() as u64);
+        buffer.text.clear();
     }
 }
 
@@ -2407,9 +2760,7 @@ fn strip_terminal_ansi(input: &str) -> String {
     while i < bytes.len() {
         if bytes[i] == 0x1b {
             if copy_start < i {
-                if let Ok(text) = std::str::from_utf8(&bytes[copy_start..i]) {
-                    out.push_str(text);
-                }
+                out.push_str(&String::from_utf8_lossy(&bytes[copy_start..i]));
             }
             if i + 1 < bytes.len() && bytes[i + 1] == b'[' {
                 i += 2;
@@ -2440,15 +2791,58 @@ fn strip_terminal_ansi(input: &str) -> String {
                 copy_start = i;
                 continue;
             }
+            // Other escapes: charset designators (`ESC ( B`) and two-byte sequences
+            // such as `ESC =`, `ESC >`, `ESC 7`, `ESC 8`. Only skip ASCII bytes so a
+            // malformed escape can never split a UTF-8 code point.
+            let next = bytes.get(i + 1).copied();
+            i += 1;
+            if let Some(next) = next {
+                if next.is_ascii() {
+                    i += 1;
+                    if matches!(next, b'(' | b')' | b'*' | b'+') {
+                        if let Some(designator) = bytes.get(i).copied() {
+                            if designator.is_ascii() {
+                                i += 1;
+                            }
+                        }
+                    }
+                }
+            }
+            copy_start = i;
+            continue;
         }
         i += 1;
     }
     if copy_start < bytes.len() {
-        if let Ok(text) = std::str::from_utf8(&bytes[copy_start..]) {
-            out.push_str(text);
-        }
+        out.push_str(&String::from_utf8_lossy(&bytes[copy_start..]));
     }
-    out.replace('\r', "")
+    out.retain(|ch| ch == '\n' || ch == '\t' || !ch.is_control());
+    out
+}
+
+/// Returns the byte index where a trailing, still-incomplete escape sequence starts (so it
+/// can be carried over to the next chunk), or `text.len()` when the text ends cleanly.
+fn incomplete_escape_start(text: &str) -> usize {
+    let bytes = text.as_bytes();
+    let Some(idx) = bytes.iter().rposition(|byte| *byte == 0x1b) else {
+        return bytes.len();
+    };
+    if bytes.len() - idx > 4096 {
+        return bytes.len();
+    }
+    let rest = &bytes[idx + 1..];
+    let complete = match rest.first() {
+        None => false,
+        Some(b'[') => rest[1..].iter().any(|byte| (0x40..=0x7e).contains(byte)),
+        Some(b']') => rest[1..].iter().any(|byte| *byte == 0x07),
+        Some(b'(') | Some(b')') | Some(b'*') | Some(b'+') => rest.len() >= 2,
+        Some(_) => true,
+    };
+    if complete {
+        bytes.len()
+    } else {
+        idx
+    }
 }
 
 fn with_agent_input_bypass<T>(f: impl FnOnce() -> T) -> T {
@@ -2473,6 +2867,9 @@ struct CachedFrame {
 
 pub fn record_frame(session_ids: &[SessionID], display: usize, rgba: &scrap::ImageRgb) {
     if session_ids.is_empty() || rgba.raw.is_empty() || rgba.w == 0 || rgba.h == 0 {
+        return;
+    }
+    if !mcp_enabled() {
         return;
     }
     let width = rgba.w.min(u32::MAX as usize) as u32;
@@ -2574,7 +2971,16 @@ fn parse_overwrite_policy(value: Option<&str>) -> Result<bool, ProtocolError> {
 }
 
 fn next_mcp_file_job_id() -> i32 {
-    FILE_JOB_ID_COUNTER.fetch_add(1, Ordering::Relaxed)
+    let previous = FILE_JOB_ID_COUNTER
+        .fetch_update(Ordering::Relaxed, Ordering::Relaxed, |current| {
+            Some(if current < FILE_JOB_ID_MIN || current >= i32::MAX - 1 {
+                FILE_JOB_ID_MIN
+            } else {
+                current + 1
+            })
+        })
+        .unwrap_or(FILE_JOB_ID_MIN);
+    previous.max(FILE_JOB_ID_MIN)
 }
 
 fn next_file_event_seq() -> u64 {
@@ -2658,6 +3064,45 @@ struct FileTransferJobState {
     current_file_num: i32,
     speed: f64,
     error: Option<String>,
+    /// The job finished but some files were skipped because they already existed.
+    skipped: bool,
+    /// The peer has reported the job's file list (`update_folder_files`).
+    files_listed: bool,
+    /// The transferred source is a single file (not a directory).
+    source_is_file: bool,
+    /// Name of the first entry in the reported file list (used by recursive delete).
+    first_entry_name: Option<String>,
+}
+
+impl FileTransferJobState {
+    fn new(
+        job_id: i32,
+        direction: FileTransferDirection,
+        local_path: &str,
+        remote_path: &str,
+        is_dir: bool,
+        overwrite_existing: bool,
+    ) -> Self {
+        Self {
+            job_id,
+            direction,
+            local_path: local_path.to_string(),
+            remote_path: remote_path.to_string(),
+            is_dir,
+            overwrite_existing,
+            status: FileTransferStatus::Running,
+            total_files: 0,
+            total_size: 0,
+            finished_size: 0,
+            current_file_num: 0,
+            speed: 0.0,
+            error: None,
+            skipped: false,
+            files_listed: false,
+            source_is_file: false,
+            first_entry_name: None,
+        }
+    }
 }
 
 fn file_transfer_snapshots(peer_id: &str) -> Vec<AgentBridgeSessionSnapshot> {
@@ -2709,17 +3154,13 @@ fn resolve_actual_file_transfer_session_id(session_handle: &str) -> Result<Sessi
         }
     }
 
-    let state = desktop_session_registry()
-        .lock()
-        .unwrap()
+    let state = lock_or_recover(desktop_session_registry())
         .get(session_handle)
         .cloned()
         .ok_or_else(|| format!("unknown file transfer session '{session_handle}'"))?;
 
     if let Some(snapshot) = latest_file_transfer_session(&state.peer_id) {
-        desktop_session_registry()
-            .lock()
-            .unwrap()
+        lock_or_recover(desktop_session_registry())
             .entry(session_handle.to_string())
             .and_modify(|entry| entry.last_actual_session = Some(snapshot.session_id));
         return Ok(snapshot.session_id);
@@ -2809,19 +3250,22 @@ fn list_remote_dir(
 ) -> Result<Value, String> {
     ensure_mcp_enabled()?;
     let session_id = resolve_actual_file_transfer_session_id(session_handle)?;
+    // Directory listings share a single per-session cache slot, so serialize queries and
+    // only accept a listing whose reported path matches the requested one.
+    let query_lock = file_dir_query_lock(session_id);
+    let _query_guard = lock_or_recover(&*query_lock);
     let before_seq = cached_remote_dir(session_id)
         .map(|dir| dir.seq)
         .unwrap_or(0);
     flutter_ffi::session_read_remote_dir(session_id, path.to_string(), include_hidden);
 
-    let dir = wait_for_remote_dir(session_id, before_seq, FILE_DIR_WAIT_TIMEOUT).ok_or_else(
-        || {
+    let (dir, path_matched) = wait_for_remote_dir(session_id, before_seq, path, FILE_DIR_WAIT_TIMEOUT)
+        .ok_or_else(|| {
             format!(
-                "timed out waiting for remote directory listing for '{}' on session '{}'",
+                "timed out waiting for remote directory listing for '{}' on session '{}' (the path may not exist or may not be readable)",
                 path, session_handle
             )
-        },
-    )?;
+        })?;
 
     let entries = dir
         .entries
@@ -2841,6 +3285,7 @@ fn list_remote_dir(
         "session": session_handle,
         "actualSession": session_id.to_string(),
         "path": dir.path,
+        "pathMatched": path_matched,
         "count": entries.len(),
         "entries": entries
     }))
@@ -2870,21 +3315,14 @@ fn create_remote_dir_sync(
     let job_id = next_mcp_file_job_id();
     register_file_transfer_job(
         session_id,
-        FileTransferJobState {
+        FileTransferJobState::new(
             job_id,
-            direction: FileTransferDirection::CreateDir,
-            local_path: String::new(),
-            remote_path: remote_path.to_string(),
-            is_dir: true,
-            overwrite_existing: true,
-            status: FileTransferStatus::Running,
-            total_files: 0,
-            total_size: 0,
-            finished_size: 0,
-            current_file_num: 0,
-            speed: 0.0,
-            error: None,
-        },
+            FileTransferDirection::CreateDir,
+            "",
+            remote_path,
+            true,
+            true,
+        ),
     );
     flutter_ffi::session_create_dir(session_id, job_id, remote_path.to_string(), true);
 
@@ -2968,24 +3406,18 @@ fn upload_path(
     }
 
     let job_id = next_mcp_file_job_id();
-    register_file_transfer_job(
-        session_id,
-        FileTransferJobState {
-            job_id,
-            direction: FileTransferDirection::Upload,
-            local_path: local_path.to_string(),
-            remote_path: remote_path.to_string(),
-            is_dir,
-            overwrite_existing,
-            status: FileTransferStatus::Running,
-            total_files: if is_dir { 0 } else { 1 },
-            total_size: if is_dir { 0 } else { metadata.len() },
-            finished_size: 0,
-            current_file_num: 0,
-            speed: 0.0,
-            error: None,
-        },
+    let mut job_state = FileTransferJobState::new(
+        job_id,
+        FileTransferDirection::Upload,
+        local_path,
+        remote_path,
+        is_dir,
+        overwrite_existing,
     );
+    job_state.total_files = if is_dir { 0 } else { 1 };
+    job_state.total_size = if is_dir { 0 } else { metadata.len() };
+    job_state.source_is_file = !is_dir;
+    register_file_transfer_job(session_id, job_state);
 
     flutter_ffi::session_send_files(
         session_id,
@@ -3086,21 +3518,14 @@ fn download_path(
     let job_id = next_mcp_file_job_id();
     register_file_transfer_job(
         session_id,
-        FileTransferJobState {
+        FileTransferJobState::new(
             job_id,
-            direction: FileTransferDirection::Download,
-            local_path: local_path.to_string(),
-            remote_path: remote_path.to_string(),
-            is_dir: false,
+            FileTransferDirection::Download,
+            local_path,
+            remote_path,
+            false,
             overwrite_existing,
-            status: FileTransferStatus::Running,
-            total_files: 0,
-            total_size: 0,
-            finished_size: 0,
-            current_file_num: 0,
-            speed: 0.0,
-            error: None,
-        },
+        ),
     );
 
     flutter_ffi::session_send_files(
@@ -3114,7 +3539,29 @@ fn download_path(
         false,
     );
 
+    let timeout = Duration::from_secs(timeout_seconds as u64);
     if !wait {
+        // Mirror empty remote sub-directories once the transfer finishes in the background.
+        let background_remote = remote_path.to_string();
+        let background_local = local.to_path_buf();
+        let spawned = std::thread::Builder::new()
+            .name("rustdesk-mcp-download-dirs".to_string())
+            .spawn(move || {
+                if let Some(state) = wait_for_file_job(session_id, job_id, timeout) {
+                    if state.status == FileTransferStatus::Done {
+                        finalize_download_dirs(
+                            session_id,
+                            &state,
+                            &background_remote,
+                            &background_local,
+                            include_hidden,
+                        );
+                    }
+                }
+            });
+        if let Err(error) = spawned {
+            log::warn!("RustDesk MCP failed to spawn empty-dir sync thread: {error}");
+        }
         let state = get_file_job_state(session_id, job_id);
         return Ok(file_job_json(
             session_handle,
@@ -3125,7 +3572,6 @@ fn download_path(
         ));
     }
 
-    let timeout = Duration::from_secs(timeout_seconds as u64);
     let state = wait_for_file_job(session_id, job_id, timeout).ok_or_else(|| {
         format!(
             "timed out waiting for download job {job_id} ('{remote_path}' -> '{local_path}') after {timeout_seconds}s"
@@ -3142,7 +3588,7 @@ fn download_path(
     }
 
     let created_empty_dirs =
-        sync_downloaded_empty_dirs(session_id, remote_path, local, include_hidden);
+        finalize_download_dirs(session_id, &state, remote_path, local, include_hidden);
 
     Ok(file_job_json(
         session_handle,
@@ -3151,6 +3597,32 @@ fn download_path(
         Some(&state),
         created_empty_dirs,
     ))
+}
+
+/// After a successful download, make sure directory downloads also materialize the local
+/// root (for completely empty remote directories) and any empty remote sub-directories.
+/// Single-file downloads skip this: the peer never answers an empty-dir query for a file.
+fn finalize_download_dirs(
+    session_id: SessionID,
+    state: &FileTransferJobState,
+    remote_path: &str,
+    local_root: &Path,
+    include_hidden: bool,
+) -> Vec<String> {
+    if state.source_is_file || (local_root.is_file() && state.total_files <= 1) {
+        return Vec::new();
+    }
+    let mut created = Vec::new();
+    if !local_root.exists() && std::fs::create_dir_all(local_root).is_ok() {
+        created.push(local_root.to_string_lossy().to_string());
+    }
+    created.extend(sync_downloaded_empty_dirs(
+        session_id,
+        remote_path,
+        local_root,
+        include_hidden,
+    ));
+    created
 }
 
 fn sync_downloaded_empty_dirs(
@@ -3172,25 +3644,120 @@ fn sync_downloaded_empty_dirs(
     else {
         return Vec::new();
     };
-    let mut created = Vec::new();
-    let root_ref = if res.root_path.is_empty() {
-        remote_path
+    // Anchor everything to the caller's requested path. The peer-reported root is only
+    // accepted when it refers to the same directory, so a malicious peer cannot re-root
+    // the relative paths we derive from its response.
+    let root_ref = if res.root_path.is_empty() || remote_root_matches(remote_path, &res.root_path) {
+        if res.root_path.is_empty() {
+            remote_path
+        } else {
+            res.root_path.as_str()
+        }
     } else {
-        res.root_path.as_str()
+        log::warn!(
+            "Ignoring empty-dir response for unexpected root '{}' (requested '{}')",
+            res.root_path,
+            remote_path
+        );
+        return Vec::new();
     };
-    for empty_dir in res.empty_dirs {
-        let Some(rel) = relative_remote_components(root_ref, &empty_dir) else {
+    let mut created = Vec::new();
+    for empty_dir in &res.empty_dirs {
+        let Some(rel) = relative_remote_components(root_ref, empty_dir) else {
             continue;
         };
+        if rel.is_empty() || !rel.iter().all(|part| is_safe_relative_component(part)) {
+            continue;
+        }
         let mut target = PathBuf::from(local_root);
         for part in rel {
             target.push(part);
+        }
+        if !target.starts_with(local_root) {
+            continue;
         }
         if std::fs::create_dir_all(&target).is_ok() {
             created.push(target.to_string_lossy().to_string());
         }
     }
     created
+}
+
+/// A relative path component is safe to join onto a local directory only if it is a single
+/// normal component: no separators, drive prefixes, `.`/`..`, or NUL bytes.
+fn is_safe_relative_component(part: &str) -> bool {
+    if part.is_empty() || part == "." || part == ".." {
+        return false;
+    }
+    if part.contains(['/', '\\', ':', '\0']) {
+        return false;
+    }
+    let mut components = Path::new(part).components();
+    matches!(
+        (components.next(), components.next()),
+        (Some(std::path::Component::Normal(_)), None)
+    )
+}
+
+fn normalize_remote_path(path: &str) -> String {
+    let unified = path.trim().replace('\\', "/");
+    let trimmed = unified.trim_end_matches('/');
+    let trimmed = if trimmed.is_empty() && unified.starts_with('/') {
+        "/"
+    } else {
+        trimmed
+    };
+    if looks_like_windows_path(path) {
+        trimmed.to_ascii_lowercase()
+    } else {
+        trimmed.to_string()
+    }
+}
+
+/// Whether a peer-reported directory path refers to the requested one. Empty and `~`-based
+/// requests are resolved by the peer, so any reported path is accepted for them.
+fn remote_paths_match(requested: &str, reported: &str) -> bool {
+    let requested = requested.trim();
+    if requested.is_empty() || requested.starts_with('~') {
+        return true;
+    }
+    normalize_remote_path(requested) == normalize_remote_path(reported)
+}
+
+/// Like [`remote_paths_match`], but also accepts a reported absolute root whose trailing
+/// components equal a relative requested path (the peer resolves relative paths).
+fn remote_root_matches(requested: &str, reported: &str) -> bool {
+    if remote_paths_match(requested, reported) {
+        return true;
+    }
+    let requested_parts = split_normalized_components(requested);
+    let reported_parts = split_normalized_components(reported);
+    if requested_parts.is_empty()
+        || requested_parts.iter().any(|part| *part == "..")
+        || requested_parts.len() > reported_parts.len()
+    {
+        return false;
+    }
+    let case_insensitive = looks_like_windows_path(requested) || looks_like_windows_path(reported);
+    let offset = reported_parts.len() - requested_parts.len();
+    requested_parts
+        .iter()
+        .zip(reported_parts[offset..].iter())
+        .all(|(left, right)| {
+            if case_insensitive {
+                left.eq_ignore_ascii_case(right)
+            } else {
+                left == right
+            }
+        })
+}
+
+fn file_dir_query_lock(session_id: SessionID) -> Arc<Mutex<()>> {
+    let locks = FILE_DIR_QUERY_LOCKS.get_or_init(|| Mutex::new(HashMap::new()));
+    lock_or_recover(locks)
+        .entry(session_id)
+        .or_insert_with(|| Arc::new(Mutex::new(())))
+        .clone()
 }
 
 fn get_file_transfer_status(session_handle: &str, job_id: i32) -> Result<Value, String> {
@@ -3215,7 +3782,9 @@ fn cancel_file_transfer(session_handle: &str, job_id: i32) -> Result<Value, Stri
     if let Some(cache) = FILE_TRANSFER_JOBS.get() {
         if let Ok(mut cache) = cache.lock() {
             if let Some(job) = cache.get_mut(&(session_id, job_id)) {
-                job.status = FileTransferStatus::Cancelled;
+                if job.status == FileTransferStatus::Running {
+                    job.status = FileTransferStatus::Cancelled;
+                }
             }
         }
     }
@@ -3253,6 +3822,7 @@ fn file_job_json(
             "currentFileNum": job.current_file_num,
             "speed": job.speed,
             "emptyDirsCreated": empty_dirs_created,
+            "skipped": job.skipped,
             "error": job.error
         }),
         None => json!({
@@ -3268,9 +3838,21 @@ fn file_job_json(
 
 fn register_file_transfer_job(session_id: SessionID, state: FileTransferJobState) {
     let cache = FILE_TRANSFER_JOBS.get_or_init(|| Mutex::new(HashMap::new()));
-    if let Ok(mut cache) = cache.lock() {
-        cache.insert((session_id, state.job_id), state);
+    let mut cache = lock_or_recover(cache);
+    if cache.len() >= FILE_TRANSFER_JOBS_MAX {
+        // Evict the oldest finished jobs (job ids are monotonically increasing).
+        let mut finished: Vec<(SessionID, i32)> = cache
+            .iter()
+            .filter(|(_, job)| job.status != FileTransferStatus::Running)
+            .map(|(key, _)| *key)
+            .collect();
+        finished.sort_by_key(|(_, job_id)| *job_id);
+        let excess = cache.len() + 1 - FILE_TRANSFER_JOBS_MAX / 2;
+        for key in finished.into_iter().take(excess) {
+            cache.remove(&key);
+        }
     }
+    cache.insert((session_id, state.job_id), state);
 }
 
 fn get_file_job_state(session_id: SessionID, job_id: i32) -> Option<FileTransferJobState> {
@@ -3315,18 +3897,38 @@ fn cached_remote_dir(session_id: SessionID) -> Option<CachedRemoteDir> {
 fn wait_for_remote_dir(
     session_id: SessionID,
     before_seq: u64,
+    requested_path: &str,
     timeout: Duration,
-) -> Option<CachedRemoteDir> {
+) -> Option<(CachedRemoteDir, bool)> {
     let deadline = Instant::now() + timeout;
+    // Once an unrelated listing shows up (UI refresh, initial home-dir push), give the
+    // requested listing a short grace period before falling back to the newest one.
+    let mut mismatch: Option<(CachedRemoteDir, Instant)> = None;
+    let mut last_seq = before_seq;
     while Instant::now() < deadline {
         if let Some(dir) = cached_remote_dir(session_id) {
-            if dir.seq > before_seq {
-                return Some(dir);
+            if dir.seq > last_seq {
+                last_seq = dir.seq;
+                if remote_paths_match(requested_path, &dir.path) {
+                    return Some((dir, true));
+                }
+                let first_seen = mismatch
+                    .as_ref()
+                    .map(|(_, seen)| *seen)
+                    .unwrap_or_else(Instant::now);
+                mismatch = Some((dir, first_seen));
             }
+        }
+        let grace_expired = mismatch
+            .as_ref()
+            .map(|(_, seen)| seen.elapsed() >= Duration::from_secs(3))
+            .unwrap_or(false);
+        if grace_expired {
+            return mismatch.map(|(dir, _)| (dir, false));
         }
         std::thread::sleep(Duration::from_millis(120));
     }
-    None
+    mismatch.map(|(dir, _)| (dir, false))
 }
 
 fn cached_empty_dirs(session_id: SessionID) -> Option<CachedEmptyDirs> {
@@ -3390,15 +3992,19 @@ pub fn record_file_folder_files(
             || entries
                 .iter()
                 .any(|entry| entry.name.contains('/') || entry.name.contains('\\'));
+        let source_is_file = total_files == 1 && entries[0].name.is_empty();
+        let first_entry_name = entries.first().map(|entry| entry.name.clone());
         if let Some(cache) = FILE_TRANSFER_JOBS.get() {
-            if let Ok(mut cache) = cache.lock() {
-                for session_id in session_ids {
-                    if let Some(job) = cache.get_mut(&(*session_id, id)) {
-                        job.total_files = total_files;
-                        job.total_size = total_size;
-                        if is_multi_or_nested {
-                            job.is_dir = true;
-                        }
+            let mut cache = lock_or_recover(cache);
+            for session_id in session_ids {
+                if let Some(job) = cache.get_mut(&(*session_id, id)) {
+                    job.total_files = total_files;
+                    job.total_size = total_size;
+                    job.files_listed = true;
+                    job.source_is_file = source_is_file;
+                    job.first_entry_name = first_entry_name.clone();
+                    if is_multi_or_nested {
+                        job.is_dir = true;
                     }
                 }
             }
@@ -3497,6 +4103,16 @@ pub fn record_file_job_done(session_ids: &[SessionID], id: i32, file_num: i32) {
     for session_id in session_ids {
         if let Some(job) = cache.get_mut(&(*session_id, id)) {
             if job.status == FileTransferStatus::Running {
+                // Recursive deletes report `job_done` periodically while files remain;
+                // only the completion of the last listed file finishes the job.
+                if job.direction == FileTransferDirection::Delete
+                    && job.total_files > 0
+                    && file_num >= 0
+                    && (file_num as usize) + 1 < job.total_files
+                {
+                    job.current_file_num = file_num;
+                    continue;
+                }
                 job.status = FileTransferStatus::Done;
                 job.current_file_num = file_num;
                 if job.total_size > 0 && job.finished_size < job.total_size {
@@ -3520,9 +4136,16 @@ pub fn record_file_job_error(session_ids: &[SessionID], id: i32, err: &str, file
     for session_id in session_ids {
         if let Some(job) = cache.get_mut(&(*session_id, id)) {
             if job.status == FileTransferStatus::Running {
-                job.status = FileTransferStatus::Error;
                 job.current_file_num = file_num;
-                job.error = Some(err.to_string());
+                if err == "skipped" {
+                    // RustDesk reports skipped (already existing / identical) files through
+                    // job_error("skipped"); the Flutter UI treats this as a finished job.
+                    job.status = FileTransferStatus::Done;
+                    job.skipped = true;
+                } else {
+                    job.status = FileTransferStatus::Error;
+                    job.error = Some(err.to_string());
+                }
             }
         }
     }
@@ -3777,9 +4400,66 @@ mod file_transfer_tests {
     fn extract_marked_terminal_output_strips_markers() {
         let raw = "C:\\>echo __S__\n__S__\nhello world\nline 2\nC:\\>echo __E__\n__E__\n";
         assert_eq!(
-            extract_marked_terminal_output(raw, "__S__", "__E__"),
-            Some("hello world\nline 2".to_string())
+            extract_marked_terminal_output(raw, "__S__", "__E__", ""),
+            Some(("hello world\nline 2".to_string(), None))
         );
+    }
+
+    #[test]
+    fn extract_marked_terminal_output_keeps_unterminated_output_and_exit_code() {
+        let raw = "user@host:~$ echo __S__\n__S__\nuser@host:~$ printf abc\nabcuser@host:~$ echo __E__:$?\n__E__:3\n";
+        assert_eq!(
+            extract_marked_terminal_output(raw, "__S__", "__E__", "printf abc"),
+            Some(("abc".to_string(), Some(3)))
+        );
+    }
+
+    #[test]
+    fn terminal_buffer_trim_respects_char_boundaries() {
+        let mut buffer = TerminalBuffer::default();
+        buffer.text = "中".repeat(TERMINAL_CACHE_MAX_BYTES / 3 + 7);
+        buffer.text.insert(0, 'a');
+        trim_terminal_buffer(&mut buffer);
+        assert!(buffer.text.len() <= TERMINAL_CACHE_MAX_BYTES);
+        assert!(buffer.text.chars().all(|ch| ch == '中'));
+        assert!(buffer.base > 0);
+    }
+
+    #[test]
+    fn strip_terminal_ansi_removes_escapes_and_controls() {
+        assert_eq!(
+            strip_terminal_ansi("\u{1b}[1;32mok\u{1b}[0m\r\n\u{1b}]0;title\u{7}\u{1b}=\u{1b}(Bdone\u{8}"),
+            "ok\ndone"
+        );
+        assert_eq!(incomplete_escape_start("abc\u{1b}[1;3"), 3);
+        assert_eq!(incomplete_escape_start("abc\u{1b}[1;3m"), 9);
+    }
+
+    #[test]
+    fn loopback_host_validation() {
+        for host in ["127.0.0.1", "127.0.0.1:59940", "localhost", "LOCALHOST:59940", "[::1]", "[::1]:59940"] {
+            assert!(is_loopback_host(host), "{host} should be accepted");
+        }
+        for host in ["evil.com", "127.0.0.1.evil.com", "localhost:abc", "[::1]x", "192.168.1.2:59940", ""] {
+            assert!(!is_loopback_host(host), "{host} should be rejected");
+        }
+    }
+
+    #[test]
+    fn safe_path_components_reject_traversal() {
+        assert!(is_safe_relative_component("sub"));
+        assert!(!is_safe_relative_component(".."));
+        assert!(!is_safe_relative_component("."));
+        assert!(!is_safe_relative_component("C:"));
+        assert!(!is_safe_relative_component("a\u{0}b"));
+        assert!(!is_safe_relative_component(""));
+    }
+
+    #[test]
+    fn rename_target_resolves_bare_names_against_parent() {
+        assert_eq!(resolve_rename_target(r"C:\data\a.txt", "b.txt"), r"C:\data\b.txt");
+        assert_eq!(resolve_rename_target("/var/data/a.txt", "b.txt"), "/var/data/b.txt");
+        assert_eq!(resolve_rename_target("/var/data/a.txt", "/tmp/b.txt"), "/tmp/b.txt");
     }
 }
 
@@ -3843,17 +4523,13 @@ fn resolve_actual_port_forward_session_id(session_handle: &str) -> Result<Sessio
         }
     }
 
-    let state = desktop_session_registry()
-        .lock()
-        .unwrap()
+    let state = lock_or_recover(desktop_session_registry())
         .get(session_handle)
         .cloned()
         .ok_or_else(|| format!("unknown port forward session '{session_handle}'"))?;
 
     if let Some(snapshot) = latest_port_forward_session(&state.peer_id) {
-        desktop_session_registry()
-            .lock()
-            .unwrap()
+        lock_or_recover(desktop_session_registry())
             .entry(session_handle.to_string())
             .and_modify(|entry| entry.last_actual_session = Some(snapshot.session_id));
         return Ok(snapshot.session_id);
@@ -3904,6 +4580,8 @@ enum PortForwardRuntimeState {
 #[derive(Debug, Clone)]
 struct PortForwardRuntimeEntry {
     seq: u64,
+    /// Identifies the listener instance that owns this entry (the seq of its first event).
+    generation: u64,
     state: PortForwardRuntimeState,
 }
 
@@ -3911,40 +4589,52 @@ fn next_port_forward_event_seq() -> u64 {
     PORT_FORWARD_EVENT_SEQ.fetch_add(1, Ordering::Relaxed)
 }
 
-pub fn record_port_forward_listening(peer_id: &str, local_port: i32) {
-    set_port_forward_state(peer_id, local_port, PortForwardRuntimeState::Listening);
+/// Records that a listener started and returns its generation, which must be passed to
+/// [`record_port_forward_stopped`] so a stale listener cannot clobber a newer one's state.
+pub fn record_port_forward_listening(peer_id: &str, local_port: i32) -> u64 {
+    let seq = next_port_forward_event_seq();
+    let cache = PORT_FORWARD_STATES.get_or_init(|| Mutex::new(HashMap::new()));
+    lock_or_recover(cache).insert(
+        (peer_id.to_string(), local_port),
+        PortForwardRuntimeEntry {
+            seq,
+            generation: seq,
+            state: PortForwardRuntimeState::Listening,
+        },
+    );
+    seq
 }
 
-pub fn record_port_forward_stopped(peer_id: &str, local_port: i32) {
-    set_port_forward_state(peer_id, local_port, PortForwardRuntimeState::Stopped);
+pub fn record_port_forward_stopped(peer_id: &str, local_port: i32, generation: u64) {
+    let Some(cache) = PORT_FORWARD_STATES.get() else {
+        return;
+    };
+    let mut cache = lock_or_recover(cache);
+    if let Some(entry) = cache.get_mut(&(peer_id.to_string(), local_port)) {
+        if entry.generation == generation {
+            entry.seq = next_port_forward_event_seq();
+            entry.state = PortForwardRuntimeState::Stopped;
+        }
+    }
 }
 
 pub fn record_port_forward_error(peer_id: &str, local_port: i32, error: &str) {
-    set_port_forward_state(
-        peer_id,
-        local_port,
-        PortForwardRuntimeState::Error(error.to_string()),
-    );
-}
-
-fn set_port_forward_state(peer_id: &str, local_port: i32, state: PortForwardRuntimeState) {
     let seq = next_port_forward_event_seq();
     let cache = PORT_FORWARD_STATES.get_or_init(|| Mutex::new(HashMap::new()));
-    if let Ok(mut cache) = cache.lock() {
-        cache.insert(
-            (peer_id.to_string(), local_port),
-            PortForwardRuntimeEntry { seq, state },
-        );
-    }
+    lock_or_recover(cache).insert(
+        (peer_id.to_string(), local_port),
+        PortForwardRuntimeEntry {
+            seq,
+            generation: seq,
+            state: PortForwardRuntimeState::Error(error.to_string()),
+        },
+    );
 }
 
 fn get_port_forward_state(peer_id: &str, local_port: i32) -> Option<PortForwardRuntimeEntry> {
     PORT_FORWARD_STATES
-        .get()?
-        .lock()
-        .ok()?
-        .get(&(peer_id.to_string(), local_port))
-        .cloned()
+        .get()
+        .and_then(|cache| lock_or_recover(cache).get(&(peer_id.to_string(), local_port)).cloned())
 }
 
 fn wait_for_port_forward_state_after(
@@ -4022,12 +4712,28 @@ fn list_port_forwards(session_handle: &str) -> Result<Value, String> {
     ensure_mcp_enabled()?;
     let session_id = resolve_actual_port_forward_session_id(session_handle)?;
     let forwards = session_port_forwards(session_id);
+    let peer_id = peer_id_for_port_forward_session(session_id).unwrap_or_default();
+    let mut entries = port_forwards_json(&forwards);
+    if let Value::Array(items) = &mut entries {
+        for (item, (local_port, _, _)) in items.iter_mut().zip(forwards.iter()) {
+            let (state, error) = match get_port_forward_state(&peer_id, *local_port).map(|entry| entry.state) {
+                Some(PortForwardRuntimeState::Listening) => ("listening", None),
+                Some(PortForwardRuntimeState::Stopped) => ("stopped", None),
+                Some(PortForwardRuntimeState::Error(error)) => ("error", Some(error)),
+                None => ("unknown", None),
+            };
+            if let Value::Object(map) = item {
+                map.insert("state".to_string(), json!(state));
+                map.insert("error".to_string(), json!(error));
+            }
+        }
+    }
     Ok(json!({
         "success": true,
         "session": session_handle,
         "actualSession": session_id.to_string(),
         "count": forwards.len(),
-        "portForwards": port_forwards_json(&forwards)
+        "portForwards": entries
     }))
 }
 
@@ -4045,18 +4751,24 @@ fn add_port_forward(
         remote_host.trim().to_string()
     };
 
-    let existing = session_port_forwards(session_id);
-    if existing.iter().any(|(port, _, _)| *port == local_port) {
-        return Err(format!(
-            "localPort {local_port} is already forwarded on session '{session_handle}'"
-        ));
-    }
-
     let peer_id = peer_id_for_port_forward_session(session_id)
         .ok_or_else(|| format!("unknown port forward session '{session_handle}'"))?;
-    let before_seq = get_port_forward_state(&peer_id, local_port)
-        .map(|entry| entry.seq)
-        .unwrap_or(0);
+    let previous = get_port_forward_state(&peer_id, local_port);
+    let existing = session_port_forwards(session_id);
+    if existing.iter().any(|(port, _, _)| *port == local_port) {
+        let listening = previous
+            .as_ref()
+            .map(|entry| entry.state == PortForwardRuntimeState::Listening)
+            .unwrap_or(false);
+        if listening {
+            return Err(format!(
+                "localPort {local_port} is already forwarded on session '{session_handle}'"
+            ));
+        }
+        // A saved rule that is not listening (bind failure / stopped): replace it.
+        flutter_ffi::session_remove_port_forward(session_id, local_port);
+    }
+    let before_seq = previous.map(|entry| entry.seq).unwrap_or(0);
 
     flutter_ffi::session_add_port_forward(session_id, local_port, host.clone(), remote_port);
     let state = wait_for_port_forward_state_after(
@@ -4094,7 +4806,15 @@ fn remove_port_forward(session_handle: &str, local_port: i32) -> Result<Value, S
     let session_id = resolve_actual_port_forward_session_id(session_handle)?;
     let peer_id = peer_id_for_port_forward_session(session_id)
         .ok_or_else(|| format!("unknown port forward session '{session_handle}'"))?;
+    let configured = session_port_forwards(session_id)
+        .iter()
+        .any(|(port, _, _)| *port == local_port);
     let prev = get_port_forward_state(&peer_id, local_port);
+    if !configured && prev.is_none() {
+        return Err(format!(
+            "localPort {local_port} is not forwarded on session '{session_handle}'"
+        ));
+    }
     let was_listening = prev
         .as_ref()
         .map(|entry| entry.state == PortForwardRuntimeState::Listening)
@@ -4102,21 +4822,30 @@ fn remove_port_forward(session_handle: &str, local_port: i32) -> Result<Value, S
     let before_seq = prev.map(|entry| entry.seq).unwrap_or(0);
 
     flutter_ffi::session_remove_port_forward(session_id, local_port);
-    let closed = if was_listening {
-        wait_for_port_forward_state_after(&peer_id, local_port, before_seq, Duration::from_secs(3))
-            .map(|entry| entry.state == PortForwardRuntimeState::Stopped)
-            .unwrap_or(false)
+    if was_listening {
+        let stopped = wait_for_port_forward_state_after(
+            &peer_id,
+            local_port,
+            before_seq,
+            Duration::from_secs(5),
+        )
+        .map(|entry| entry.state == PortForwardRuntimeState::Stopped)
+        .unwrap_or(false);
+        if !stopped {
+            return Err(format!(
+                "the rule for localPort {local_port} was removed, but its listener did not stop within 5s and may still be bound"
+            ));
+        }
     } else {
         std::thread::sleep(Duration::from_millis(120));
-        true
-    };
+    }
     let forwards = session_port_forwards(session_id);
     Ok(json!({
         "success": true,
         "session": session_handle,
         "actualSession": session_id.to_string(),
         "removedLocalPort": local_port,
-        "closed": closed,
+        "closed": true,
         "portForwards": port_forwards_json(&forwards)
     }))
 }
@@ -4146,16 +4875,51 @@ fn optional_i32(args: &Map<String, Value>, key: &str) -> Result<Option<i32>, Pro
 #[derive(Debug, Clone)]
 struct CachedClipboard {
     text: String,
+    format: String,
+    truncated: bool,
     updated_at_ms: u64,
 }
 
+fn clipboard_format_name(format: ClipboardFormat) -> &'static str {
+    match format {
+        ClipboardFormat::Text => "text",
+        ClipboardFormat::Rtf => "rtf",
+        ClipboardFormat::Html => "html",
+        ClipboardFormat::ImageRgba => "image_rgba",
+        ClipboardFormat::ImagePng => "image_png",
+        ClipboardFormat::ImageSvg => "image_svg",
+        _ => "other",
+    }
+}
+
+fn truncate_to_char_boundary(text: &mut String, max_bytes: usize) -> bool {
+    if text.len() <= max_bytes {
+        return false;
+    }
+    let mut cut = max_bytes;
+    while cut > 0 && !text.is_char_boundary(cut) {
+        cut -= 1;
+    }
+    text.truncate(cut);
+    true
+}
+
 pub fn record_remote_clipboards(peer_id: &str, clipboards: &[Clipboard]) {
-    if peer_id.is_empty() || clipboards.is_empty() {
+    if peer_id.is_empty() || clipboards.is_empty() || !mcp_enabled() {
         return;
     }
-    let mut latest_text = None;
+    let mut latest: Option<CachedClipboard> = None;
+    let mut first_format: Option<&'static str> = None;
     for cb in clipboards {
-        if cb.format.enum_value_or_default() != ClipboardFormat::Text {
+        let format = cb.format.enum_value_or_default();
+        if format != ClipboardFormat::Text {
+            if first_format.is_none() {
+                first_format = Some(clipboard_format_name(format));
+            }
+            continue;
+        }
+        // Bound the work done on untrusted peer data before (and after) decompression.
+        if cb.content.len() > CLIPBOARD_MAX_BYTES {
             continue;
         }
         let bytes = if cb.compress {
@@ -4163,27 +4927,32 @@ pub fn record_remote_clipboards(peer_id: &str, clipboards: &[Clipboard]) {
         } else {
             cb.content.to_vec()
         };
-        if let Ok(text) = String::from_utf8(bytes) {
-            latest_text = Some(text);
-        }
+        let mut text = String::from_utf8_lossy(&bytes).into_owned();
+        let truncated = truncate_to_char_boundary(&mut text, CLIPBOARD_MAX_BYTES);
+        latest = Some(CachedClipboard {
+            text,
+            format: "text".to_string(),
+            truncated,
+            updated_at_ms: 0,
+        });
     }
-    let Some(text) = latest_text else {
-        return;
+    let mut entry = match (latest, first_format) {
+        (Some(entry), _) => entry,
+        // The peer copied non-text content: drop the stale text so callers do not read it.
+        (None, Some(format)) => CachedClipboard {
+            text: String::new(),
+            format: format.to_string(),
+            truncated: false,
+            updated_at_ms: 0,
+        },
+        (None, None) => return,
     };
-    let updated_at_ms = SystemTime::now()
+    entry.updated_at_ms = SystemTime::now()
         .duration_since(UNIX_EPOCH)
         .map(|duration| duration.as_millis().min(u64::MAX as u128) as u64)
         .unwrap_or_default();
     let cache = REMOTE_CLIPBOARD_CACHE.get_or_init(|| Mutex::new(HashMap::new()));
-    if let Ok(mut cache) = cache.lock() {
-        cache.insert(
-            peer_id.to_string(),
-            CachedClipboard {
-                text,
-                updated_at_ms,
-            },
-        );
-    }
+    lock_or_recover(cache).insert(peer_id.to_string(), entry);
 }
 
 fn conn_type_name(conn_type: ConnType) -> &'static str {
@@ -4255,6 +5024,26 @@ fn list_peers(include_lan: bool) -> Result<Value, String> {
         }
     }
 
+    // Favorites that are neither recent nor discovered on the LAN would otherwise be listed
+    // in `favorites` without any peer details.
+    for id in &fav_ids {
+        let id = id.trim();
+        if id.is_empty() || seen.contains(id) {
+            continue;
+        }
+        let config = PeerConfig::load(id);
+        seen.insert(id.to_string());
+        peers.push(json!({
+            "id": id,
+            "alias": config.options.get("alias").cloned().unwrap_or_default(),
+            "hostname": config.info.hostname.clone(),
+            "username": config.info.username.clone(),
+            "platform": config.info.platform.clone(),
+            "favorite": true,
+            "source": "favorite"
+        }));
+    }
+
     Ok(json!({
         "success": true,
         "count": peers.len(),
@@ -4289,7 +5078,7 @@ fn list_sessions() -> Result<Value, String> {
                     snapshot.peer_ready || has_cached_remote_dir(snapshot.session_id)
                 }
                 ConnType::TERMINAL => snapshot.peer_ready,
-                ConnType::PORT_FORWARD => true,
+                ConnType::PORT_FORWARD => snapshot.peer_ready,
                 _ => snapshot.peer_ready || (snapshot.width > 0 && snapshot.height > 0),
             };
             json!({
@@ -4346,25 +5135,175 @@ fn close_session(session_handle: &str) -> Result<Value, String> {
     }))
 }
 
+struct MarkerLine {
+    start: usize,
+    end: usize,
+    suffix: String,
+}
+
+/// Finds the first complete (newline-terminated) line whose trimmed content is `marker`,
+/// optionally followed by `:<suffix>` when `allow_suffix` is set.
+fn find_marker_line(text: &str, marker: &str, allow_suffix: bool) -> Option<MarkerLine> {
+    let mut line_start = 0usize;
+    while let Some(rel) = text[line_start..].find('\n') {
+        let line_end = line_start + rel;
+        let line = text[line_start..line_end].trim();
+        if let Some(rest) = line.strip_prefix(marker) {
+            if rest.is_empty() || (allow_suffix && rest.starts_with(':')) {
+                return Some(MarkerLine {
+                    start: line_start,
+                    end: line_end + 1,
+                    suffix: rest.trim_start_matches(':').trim().to_string(),
+                });
+            }
+        }
+        line_start = line_end + 1;
+    }
+    None
+}
+
+/// Extracts the shell prompt printed in front of the echoed `echo <marker>` input line.
+fn detect_terminal_prompt(before_marker: &str, marker: &str) -> String {
+    let echo = format!("echo {marker}");
+    let Some(pos) = before_marker.rfind(echo.as_str()) else {
+        return String::new();
+    };
+    let line_begin = before_marker[..pos].rfind('\n').map(|idx| idx + 1).unwrap_or(0);
+    before_marker[line_begin..pos].trim().to_string()
+}
+
+/// Removes the echoed command line, the echoed end-marker input and trailing prompts from
+/// the text captured between the start and end marker lines. Output that was not
+/// terminated by a newline (and therefore shares a line with the next prompt) is kept.
+fn clean_marked_body(
+    body: &str,
+    command: &str,
+    prompt: &str,
+    end_marker: &str,
+    strip_command_echo: bool,
+) -> String {
+    let mut lines: Vec<String> = body.split('\n').map(|line| line.to_string()).collect();
+    if strip_command_echo {
+        while lines
+            .first()
+            .map(|line| line.trim().is_empty())
+            .unwrap_or(false)
+        {
+            lines.remove(0);
+        }
+        let first_command_line = command.lines().next().unwrap_or_default().trim();
+        if !first_command_line.is_empty() {
+            let is_echo = lines
+                .first()
+                .map(|line| line.trim_end().ends_with(first_command_line))
+                .unwrap_or(false);
+            if is_echo {
+                lines.remove(0);
+            }
+        }
+    }
+    while lines
+        .last()
+        .map(|line| line.trim().is_empty())
+        .unwrap_or(false)
+    {
+        lines.pop();
+    }
+    let echo_end = format!("echo {end_marker}");
+    if let Some(last) = lines.pop() {
+        let kept = match last.find(echo_end.as_str()) {
+            Some(pos) => {
+                let head = last[..pos].trim_end();
+                let head = if prompt.is_empty() {
+                    head
+                } else {
+                    head.strip_suffix(prompt).unwrap_or(head)
+                };
+                head.to_string()
+            }
+            None => last,
+        };
+        if !kept.trim().is_empty() {
+            lines.push(kept);
+        }
+    }
+    while lines
+        .last()
+        .map(|line| {
+            let trimmed = line.trim();
+            trimmed.is_empty() || (!prompt.is_empty() && trimmed == prompt)
+        })
+        .unwrap_or(false)
+    {
+        lines.pop();
+    }
+    lines.join("\n")
+}
+
+/// Extracts the output between the start and end marker lines from a complete, ANSI-stripped
+/// transcript. Returns the cleaned output and the exit code reported after the end marker.
 fn extract_marked_terminal_output(
     text: &str,
     start_marker: &str,
     end_marker: &str,
-) -> Option<String> {
-    let lines: Vec<&str> = text.lines().collect();
-    let start_idx = lines.iter().position(|line| line.trim() == start_marker)?;
-    let end_rel_idx = lines[start_idx + 1..]
-        .iter()
-        .position(|line| line.trim() == end_marker)?;
-    let end_idx = start_idx + 1 + end_rel_idx;
+    command: &str,
+) -> Option<(String, Option<i32>)> {
+    let start = find_marker_line(text, start_marker, false)?;
+    let prompt = detect_terminal_prompt(&text[..start.start], start_marker);
+    let rest = &text[start.end..];
+    let end = find_marker_line(rest, end_marker, true)?;
+    let output = clean_marked_body(&rest[..end.start], command, &prompt, end_marker, true);
+    Some((output, end.suffix.parse::<i32>().ok()))
+}
 
-    let mut slice: Vec<&str> = lines[start_idx + 1..end_idx].to_vec();
-    if let Some(last) = slice.last() {
-        if last.contains(end_marker) {
-            slice.pop();
+/// Allows at most one `terminal_exec` per (session, terminal) at a time; markers and
+/// captured output of concurrent executions would otherwise interleave.
+struct TerminalExecGuard {
+    key: (SessionID, i32),
+}
+
+impl TerminalExecGuard {
+    fn acquire(session_id: SessionID, terminal_id: i32) -> Option<Self> {
+        let busy = TERMINAL_EXEC_BUSY.get_or_init(|| Mutex::new(HashSet::new()));
+        if lock_or_recover(busy).insert((session_id, terminal_id)) {
+            Some(Self {
+                key: (session_id, terminal_id),
+            })
+        } else {
+            None
         }
     }
-    Some(slice.join("\n").trim().to_string())
+}
+
+impl Drop for TerminalExecGuard {
+    fn drop(&mut self) {
+        if let Some(busy) = TERMINAL_EXEC_BUSY.get() {
+            lock_or_recover(busy).remove(&self.key);
+        }
+    }
+}
+
+fn terminal_closed_note(text: &str, terminal_id: i32) -> Option<String> {
+    for prefix in [
+        format!("[terminal closed {terminal_id},"),
+        format!("[terminal error {terminal_id}:"),
+    ] {
+        if let Some(pos) = text.find(prefix.as_str()) {
+            let note = &text[pos..];
+            let note_end = note.find(']').map(|idx| idx + 1).unwrap_or(note.len());
+            return Some(note[..note_end].to_string());
+        }
+    }
+    None
+}
+
+fn tail_chars(text: &str, limit: usize) -> (String, bool) {
+    let count = text.chars().count();
+    if count <= limit {
+        (text.to_string(), false)
+    } else {
+        (text.chars().skip(count - limit).collect(), true)
+    }
 }
 
 fn terminal_exec(
@@ -4375,10 +5314,21 @@ fn terminal_exec(
     limit: usize,
 ) -> Result<Value, String> {
     ensure_mcp_enabled()?;
-    if command.trim().is_empty() {
+    let command_line = command.trim_end_matches(['\r', '\n']);
+    if command_line.trim().is_empty() {
         return Err("command must not be empty".to_string());
     }
     let session_id = resolve_actual_terminal_session_id(session_handle)?;
+    open_pending_terminal_if_ready(session_id);
+    let session = flutter::sessions::get_session_by_session_id(&session_id)
+        .ok_or_else(|| format!("unknown terminal session '{session_handle}'"))?;
+    let is_windows = session.peer_platform().eq_ignore_ascii_case("Windows");
+    let _guard = TerminalExecGuard::acquire(session_id, terminal_id).ok_or_else(|| {
+        format!(
+            "another terminal_exec is still running on terminal {terminal_id} of session '{session_handle}'"
+        )
+    })?;
+
     let nonce = TERMINAL_EXEC_NONCE.fetch_add(1, Ordering::Relaxed);
     let ts = SystemTime::now()
         .duration_since(UNIX_EPOCH)
@@ -4386,40 +5336,89 @@ fn terminal_exec(
         .unwrap_or_default();
     let start_marker = format!("__RDMCP_S_{ts}_{nonce}__");
     let end_marker = format!("__RDMCP_E_{ts}_{nonce}__");
+    // `%ERRORLEVEL%` is expanded by cmd.exe; `$?` by POSIX shells. Shells that do not expand
+    // them simply print the literal text, which yields `exitCode: null`.
+    let end_echo = if is_windows {
+        format!("echo {end_marker}:%ERRORLEVEL%\r")
+    } else {
+        format!("echo {end_marker}:$?\r")
+    };
 
-    clear_terminal_output(session_id, terminal_id);
+    let deadline = Instant::now() + Duration::from_secs(timeout_seconds as u64);
+    let start_deadline = std::cmp::min(deadline, Instant::now() + TERMINAL_EXEC_START_TIMEOUT);
+    let mut read_pos = terminal_output_end(session_id, terminal_id);
+    let mut carry = String::new();
+    let mut clean = String::new();
+    let mut prompt = String::new();
+    let mut started = false;
+    let mut lost_output = false;
+    let mut front_truncated = false;
+
     flutter_ffi::session_send_terminal_input(
         session_id,
         terminal_id,
         format!("echo {start_marker}\r"),
     );
-    std::thread::sleep(Duration::from_millis(80));
-    flutter_ffi::session_send_terminal_input(
-        session_id,
-        terminal_id,
-        format!("{}\r", command.trim_end_matches(['\r', '\n'])),
-    );
-    std::thread::sleep(Duration::from_millis(80));
-    flutter_ffi::session_send_terminal_input(
-        session_id,
-        terminal_id,
-        format!("echo {end_marker}\r"),
-    );
 
-    let deadline = Instant::now() + Duration::from_secs(timeout_seconds as u64);
-    let mut last_clean = String::new();
-    while Instant::now() < deadline {
-        let raw = cached_terminal_output(session_id, terminal_id, limit.max(65536));
-        let clean = strip_terminal_ansi(&raw);
-        if let Some(extracted) = extract_marked_terminal_output(&clean, &start_marker, &end_marker) {
-            let truncated = if extracted.chars().count() > limit {
-                extracted
-                    .chars()
-                    .skip(extracted.chars().count().saturating_sub(limit))
-                    .collect()
-            } else {
-                extracted
-            };
+    loop {
+        let (chunk, next_pos, lost) = terminal_output_since(session_id, terminal_id, read_pos);
+        read_pos = next_pos;
+        lost_output |= lost;
+        if !chunk.is_empty() {
+            carry.push_str(&chunk);
+            let split = incomplete_escape_start(&carry);
+            let pending = carry.split_off(split);
+            clean.push_str(&strip_terminal_ansi(&carry));
+            carry = pending;
+        }
+
+        if let Some(note) = terminal_closed_note(&clean, terminal_id) {
+            let (tail, truncated) = tail_chars(&clean, limit);
+            return Ok(json!({
+                "success": false,
+                "session": session_handle,
+                "actualSession": session_id.to_string(),
+                "terminalId": terminal_id,
+                "command": command,
+                "completed": false,
+                "terminalClosed": true,
+                "error": note,
+                "output": tail,
+                "truncated": truncated || lost_output || front_truncated
+            }));
+        }
+
+        if !started {
+            if let Some(marker) = find_marker_line(&clean, &start_marker, false) {
+                prompt = detect_terminal_prompt(&clean[..marker.start], &start_marker);
+                clean.drain(..marker.end);
+                started = true;
+                flutter_ffi::session_send_terminal_input(
+                    session_id,
+                    terminal_id,
+                    format!("{command_line}\r"),
+                );
+                std::thread::sleep(Duration::from_millis(30));
+                flutter_ffi::session_send_terminal_input(session_id, terminal_id, end_echo.clone());
+                continue;
+            }
+            if Instant::now() >= start_deadline {
+                let (tail, _) = tail_chars(&clean, limit);
+                return Err(format!(
+                    "terminal {terminal_id} did not respond to the start marker within {}s; make sure the terminal is open and authenticated. Recent output: {tail}",
+                    TERMINAL_EXEC_START_TIMEOUT.as_secs()
+                ));
+            }
+        } else if let Some(marker) = find_marker_line(&clean, &end_marker, true) {
+            let output = clean_marked_body(
+                &clean[..marker.start],
+                command_line,
+                &prompt,
+                &end_marker,
+                !front_truncated,
+            );
+            let exit_code = marker.suffix.parse::<i32>().ok();
+            let (output, truncated) = tail_chars(&output, limit);
             return Ok(json!({
                 "success": true,
                 "session": session_handle,
@@ -4427,21 +5426,28 @@ fn terminal_exec(
                 "terminalId": terminal_id,
                 "command": command,
                 "completed": true,
-                "output": truncated
+                "exitCode": exit_code,
+                "output": output,
+                "truncated": truncated || lost_output || front_truncated
             }));
         }
-        last_clean = clean;
-        std::thread::sleep(Duration::from_millis(120));
+
+        if clean.len() > TERMINAL_EXEC_MAX_COLLECT_BYTES {
+            let mut cut = clean.len() - TERMINAL_EXEC_MAX_COLLECT_BYTES;
+            while cut < clean.len() && !clean.is_char_boundary(cut) {
+                cut += 1;
+            }
+            clean.drain(..cut);
+            front_truncated = true;
+        }
+
+        if Instant::now() >= deadline {
+            break;
+        }
+        std::thread::sleep(Duration::from_millis(100));
     }
 
-    let tail = if last_clean.chars().count() > limit {
-        last_clean
-            .chars()
-            .skip(last_clean.chars().count().saturating_sub(limit))
-            .collect()
-    } else {
-        last_clean
-    };
+    let (tail, truncated) = tail_chars(&clean, limit);
     Ok(json!({
         "success": false,
         "session": session_handle,
@@ -4450,7 +5456,8 @@ fn terminal_exec(
         "command": command,
         "completed": false,
         "timedOut": true,
-        "output": tail
+        "output": tail,
+        "truncated": truncated || lost_output || front_truncated
     }))
 }
 
@@ -4462,9 +5469,20 @@ fn mouse_scroll(
     y: Option<i32>,
 ) -> Result<Value, String> {
     ensure_mcp_enabled()?;
+    let position = match (x, y) {
+        (Some(px), Some(py)) => Some((px, py)),
+        (None, None) => None,
+        _ => return Err("x and y must be provided together".to_string()),
+    };
+    // Deltas are wheel notches; the remote side scales each notch (e.g. x120 on Windows).
+    let delta_y = delta_y.clamp(-MOUSE_SCROLL_MAX_NOTCHES, MOUSE_SCROLL_MAX_NOTCHES);
+    let delta_x = delta_x.clamp(-MOUSE_SCROLL_MAX_NOTCHES, MOUSE_SCROLL_MAX_NOTCHES);
+    if delta_x == 0 && delta_y == 0 {
+        return Err("deltaY or deltaX must be non-zero".to_string());
+    }
     let session_id = resolve_actual_session_id(session_handle)?;
     let session = desktop_session(session_handle)?;
-    if let (Some(px), Some(py)) = (x, y) {
+    if let Some((px, py)) = position {
         session.send_mouse_agent(MOUSE_TYPE_MOVE, px, py, false, false, false, false);
         std::thread::sleep(Duration::from_millis(30));
     }
@@ -4547,51 +5565,166 @@ fn delete_remote_path(
         return Err("path must not be empty".to_string());
     }
     let session_id = resolve_actual_file_transfer_session_id(session_handle)?;
+    let session = flutter::sessions::get_session_by_session_id(&session_id)
+        .ok_or_else(|| format!("unknown file transfer session '{session_handle}'"))?;
+
+    if !recursive {
+        let job_id = next_mcp_file_job_id();
+        register_file_transfer_job(
+            session_id,
+            FileTransferJobState::new(job_id, FileTransferDirection::Delete, "", path, false, true),
+        );
+        flutter_ffi::session_remove_file(session_id, job_id, path.to_string(), 0, true);
+        let state = wait_for_job_outcome(session_id, job_id, FILE_CREATE_DIR_WAIT_TIMEOUT, || {
+            format!("timed out deleting remote path '{path}' (job {job_id})")
+        });
+        return match state {
+            Ok(_) => Ok(delete_result_json(session_handle, session_id, job_id, path, false, 0)),
+            Err(file_error) => {
+                // `remove_file` fails on directories; delete the directory only if it is empty.
+                let listing = list_remote_dir(&session_id.to_string(), path, true).ok();
+                let entry_count = listing
+                    .as_ref()
+                    .filter(|value| value["pathMatched"].as_bool().unwrap_or(false))
+                    .and_then(|value| value["count"].as_u64());
+                match entry_count {
+                    Some(0) => {
+                        let dir_job = remove_remote_empty_dirs(session_id, path)?;
+                        Ok(delete_result_json(session_handle, session_id, dir_job, path, false, 0))
+                    }
+                    Some(count) => Err(format!(
+                        "'{path}' is a directory with {count} entries; pass recursive=true to delete it"
+                    )),
+                    None => Err(file_error),
+                }
+            }
+        };
+    }
+
+    // Recursive delete mirrors the RustDesk UI flow: enumerate every file below `path`,
+    // delete them one by one (the io loop chains the removals once no-confirm is set),
+    // then remove the remaining (now empty) directory tree.
     let job_id = next_mcp_file_job_id();
     register_file_transfer_job(
         session_id,
-        FileTransferJobState {
-            job_id,
-            direction: FileTransferDirection::Delete,
-            local_path: String::new(),
-            remote_path: path.to_string(),
-            is_dir: recursive,
-            overwrite_existing: true,
-            status: FileTransferStatus::Running,
-            total_files: 0,
-            total_size: 0,
-            finished_size: 0,
-            current_file_num: 0,
-            speed: 0.0,
-            error: None,
-        },
+        FileTransferJobState::new(job_id, FileTransferDirection::Delete, "", path, true, true),
     );
-
-    if recursive {
-        flutter_ffi::session_remove_all_empty_dirs(session_id, job_id, path.to_string(), true);
-    } else {
-        flutter_ffi::session_remove_file(session_id, job_id, path.to_string(), 0, true);
+    flutter_ffi::session_read_dir_to_remove_recursive(session_id, job_id, path.to_string(), true, true);
+    let listed = wait_for_file_job_listing(session_id, job_id, FILE_DIR_WAIT_TIMEOUT)
+        .ok_or_else(|| format!("timed out listing remote path '{path}' for deletion (job {job_id})"))?;
+    if listed.status == FileTransferStatus::Error {
+        return Err(listed
+            .error
+            .unwrap_or_else(|| format!("failed to list remote path '{path}' for deletion")));
     }
 
-    let state = wait_for_file_job(session_id, job_id, FILE_CREATE_DIR_WAIT_TIMEOUT).ok_or_else(
-        || format!("timed out deleting remote path '{path}' (job {job_id})"),
-    )?;
+    let mut deleted_files = 0usize;
+    if listed.total_files > 0 {
+        let first_name = listed.first_entry_name.clone().unwrap_or_default();
+        let first_path = if first_name.is_empty() {
+            path.to_string()
+        } else {
+            format!("{}{}{}", path, session.get_path_sep(true), first_name)
+        };
+        session.send(Data::SetNoConfirm(job_id));
+        flutter_ffi::session_remove_file(session_id, job_id, first_path, 0, true);
+        let per_file_budget = Duration::from_millis(200).saturating_mul(listed.total_files.min(100_000) as u32);
+        let timeout = std::cmp::min(
+            FILE_CREATE_DIR_WAIT_TIMEOUT.saturating_add(per_file_budget),
+            Duration::from_secs(FILE_TRANSFER_MAX_TIMEOUT_SECS as u64),
+        );
+        wait_for_job_outcome(session_id, job_id, timeout, || {
+            format!("timed out deleting files below remote path '{path}' (job {job_id})")
+        })?;
+        deleted_files = listed.total_files;
+    }
+    if listed.source_is_file {
+        // `path` itself was a single file and has been deleted above.
+        return Ok(delete_result_json(session_handle, session_id, job_id, path, true, deleted_files));
+    }
+
+    remove_remote_empty_dirs(session_id, path)?;
+    Ok(delete_result_json(session_handle, session_id, job_id, path, true, deleted_files))
+}
+
+fn delete_result_json(
+    session_handle: &str,
+    session_id: SessionID,
+    job_id: i32,
+    path: &str,
+    recursive: bool,
+    deleted_files: usize,
+) -> Value {
+    json!({
+        "success": true,
+        "session": session_handle,
+        "actualSession": session_id.to_string(),
+        "jobId": job_id,
+        "path": path,
+        "recursive": recursive,
+        "deletedFiles": deleted_files
+    })
+}
+
+/// Removes `path` and every empty directory below it (peer-side `remove_all_empty_dir`).
+fn remove_remote_empty_dirs(session_id: SessionID, path: &str) -> Result<i32, String> {
+    let job_id = next_mcp_file_job_id();
+    register_file_transfer_job(
+        session_id,
+        FileTransferJobState::new(job_id, FileTransferDirection::Delete, "", path, true, true),
+    );
+    flutter_ffi::session_remove_all_empty_dirs(session_id, job_id, path.to_string(), true);
+    wait_for_job_outcome(session_id, job_id, FILE_CREATE_DIR_WAIT_TIMEOUT, || {
+        format!("timed out removing remote directory '{path}' (job {job_id})")
+    })?;
+    Ok(job_id)
+}
+
+fn wait_for_job_outcome(
+    session_id: SessionID,
+    job_id: i32,
+    timeout: Duration,
+    timeout_message: impl Fn() -> String,
+) -> Result<FileTransferJobState, String> {
+    let state = wait_for_file_job(session_id, job_id, timeout).ok_or_else(&timeout_message)?;
     match state.status {
-        FileTransferStatus::Done => Ok(json!({
-            "success": true,
-            "session": session_handle,
-            "actualSession": session_id.to_string(),
-            "jobId": job_id,
-            "path": path,
-            "recursive": recursive
-        })),
+        FileTransferStatus::Done => Ok(state),
         FileTransferStatus::Error => Err(state
             .error
-            .unwrap_or_else(|| format!("failed to delete remote path '{path}'"))),
-        FileTransferStatus::Cancelled => Err(format!("delete job {job_id} was cancelled")),
-        FileTransferStatus::Running => {
-            Err(format!("timed out deleting remote path '{path}' (job {job_id})"))
+            .unwrap_or_else(|| format!("remote file job {job_id} failed"))),
+        FileTransferStatus::Cancelled => Err(format!("remote file job {job_id} was cancelled")),
+        FileTransferStatus::Running => Err(timeout_message()),
+    }
+}
+
+fn wait_for_file_job_listing(
+    session_id: SessionID,
+    job_id: i32,
+    timeout: Duration,
+) -> Option<FileTransferJobState> {
+    let deadline = Instant::now() + timeout;
+    while Instant::now() < deadline {
+        if let Some(state) = get_file_job_state(session_id, job_id) {
+            if state.files_listed || state.status != FileTransferStatus::Running {
+                return Some(state);
+            }
         }
+        std::thread::sleep(Duration::from_millis(120));
+    }
+    None
+}
+
+/// Predicts the destination path of a rename. The peer joins `newName` onto the parent of
+/// `path` (bare names stay in the same directory; absolute names move the entry).
+fn resolve_rename_target(path: &str, new_name: &str) -> String {
+    let new_name = new_name.trim();
+    if new_name.contains(['/', '\\']) || looks_like_windows_path(new_name) {
+        return new_name.to_string();
+    }
+    let trimmed = path.trim_end_matches(['/', '\\']);
+    match trimmed.rfind(['/', '\\']) {
+        Some(idx) => format!("{}{}", &trimmed[..=idx], new_name),
+        None => new_name.to_string(),
     }
 }
 
@@ -4604,55 +5737,47 @@ fn rename_remote_path(
     if path.trim().is_empty() || new_name.trim().is_empty() {
         return Err("path and newName must not be empty".to_string());
     }
+    let target = resolve_rename_target(path, new_name);
     let session_id = resolve_actual_file_transfer_session_id(session_handle)?;
     let job_id = next_mcp_file_job_id();
     register_file_transfer_job(
         session_id,
-        FileTransferJobState {
-            job_id,
-            direction: FileTransferDirection::Rename,
-            local_path: String::new(),
-            remote_path: path.to_string(),
-            is_dir: false,
-            overwrite_existing: true,
-            status: FileTransferStatus::Running,
-            total_files: 0,
-            total_size: 0,
-            finished_size: 0,
-            current_file_num: 0,
-            speed: 0.0,
-            error: None,
-        },
+        FileTransferJobState::new(job_id, FileTransferDirection::Rename, "", path, false, true),
     );
 
     flutter_ffi::session_rename_file(session_id, job_id, path.to_string(), new_name.to_string(), true);
 
-    let state = wait_for_file_job(session_id, job_id, FILE_CREATE_DIR_WAIT_TIMEOUT).ok_or_else(
-        || format!("timed out renaming remote path '{path}' to '{new_name}' (job {job_id})"),
-    )?;
-    match state.status {
-        FileTransferStatus::Done => Ok(json!({
-            "success": true,
-            "session": session_handle,
-            "actualSession": session_id.to_string(),
-            "jobId": job_id,
-            "path": path,
-            "newName": new_name
-        })),
-        FileTransferStatus::Error => Err(state
-            .error
-            .unwrap_or_else(|| format!("failed to rename remote path '{path}'"))),
-        FileTransferStatus::Cancelled => Err(format!("rename job {job_id} was cancelled")),
-        FileTransferStatus::Running => Err(format!(
-            "timed out renaming remote path '{path}' to '{new_name}' (job {job_id})"
-        )),
-    }
+    wait_for_job_outcome(session_id, job_id, FILE_CREATE_DIR_WAIT_TIMEOUT, || {
+        format!("timed out renaming remote path '{path}' to '{target}' (job {job_id})")
+    })?;
+    Ok(json!({
+        "success": true,
+        "session": session_handle,
+        "actualSession": session_id.to_string(),
+        "jobId": job_id,
+        "path": path,
+        "newName": new_name,
+        "newPath": target
+    }))
 }
 
 fn send_ctrl_alt_del(session_handle: &str) -> Result<Value, String> {
     ensure_mcp_enabled()?;
     let session_id = resolve_actual_session_id(session_handle)?;
-    flutter_ffi::session_ctrl_alt_del(session_id);
+    let session = desktop_session(session_handle)?;
+    // Build the event for the target session's platform (not the UI's focused tab) and send
+    // it through the agent path so an active local input lock does not drop it.
+    let mut key_event = KeyEvent::new();
+    if session.peer_platform() == "Windows" {
+        key_event.set_control_key(ControlKey::CtrlAltDel);
+        key_event.down = true;
+    } else {
+        key_event.set_control_key(ControlKey::Delete);
+        crate::keyboard::client::legacy_modifiers(&mut key_event, true, true, false, false);
+        key_event.press = true;
+    }
+    key_event.mode = KeyboardMode::Legacy.into();
+    session.send_key_event_agent(&key_event);
     Ok(json!({
         "success": true,
         "session": session_handle,
@@ -4663,7 +5788,8 @@ fn send_ctrl_alt_del(session_handle: &str) -> Result<Value, String> {
 fn lock_remote_screen(session_handle: &str) -> Result<Value, String> {
     ensure_mcp_enabled()?;
     let session_id = resolve_actual_session_id(session_handle)?;
-    flutter_ffi::session_lock_screen(session_id);
+    let session = desktop_session(session_handle)?;
+    session.send_key_event_agent(&crate::keyboard::client::event_lock_screen());
     Ok(json!({
         "success": true,
         "session": session_handle,
@@ -4704,9 +5830,15 @@ fn elevate_session(
             );
             "logon"
         }
-        _ => {
+        (None, None) => {
             flutter_ffi::session_elevate_direct(session_id);
             "direct"
+        }
+        _ => {
+            return Err(
+                "username and password must be provided together (omit both for direct elevation)"
+                    .to_string(),
+            )
         }
     };
     Ok(json!({
@@ -4724,6 +5856,11 @@ fn change_resolution(
     height: i32,
 ) -> Result<Value, String> {
     ensure_mcp_enabled()?;
+    if display < 0 || width < 320 || height < 240 {
+        return Err(format!(
+            "invalid resolution request: display must be >= 0, width >= 320 and height >= 240 (got display={display}, {width}x{height})"
+        ));
+    }
     let session_id = resolve_actual_session_id(session_handle)?;
     flutter_ffi::session_change_resolution(session_id, display, width, height);
     Ok(json!({
@@ -4742,6 +5879,9 @@ fn toggle_virtual_display(
     enabled: bool,
 ) -> Result<Value, String> {
     ensure_mcp_enabled()?;
+    if index < 0 {
+        return Err(format!("virtual display index must be >= 0 (got {index})"));
+    }
     let session_id = resolve_actual_session_id(session_handle)?;
     flutter_ffi::session_toggle_virtual_display(session_id, index, enabled);
     Ok(json!({
@@ -4757,8 +5897,28 @@ fn write_remote_clipboard(session_handle: &str, text: &str) -> Result<Value, Str
     ensure_mcp_enabled()?;
     let session_id = resolve_actual_session_id(session_handle)?;
     let session = desktop_session(session_handle)?;
+    if text.len() > CLIPBOARD_MAX_BYTES {
+        return Err(format!(
+            "clipboard text is {} bytes; the limit is {CLIPBOARD_MAX_BYTES} bytes",
+            text.len()
+        ));
+    }
+    if session.lc.read().unwrap().disable_clipboard.v {
+        return Err("clipboard sync is disabled for this session".to_string());
+    }
+    if !*session.server_clipboard_enabled.read().unwrap() {
+        return Err("the remote peer does not allow clipboard access for this session".to_string());
+    }
+    let raw = text.as_bytes();
+    let compressed = hbb_common::compress::compress(raw);
+    let compress = compressed.len() < raw.len();
     let mut cb = Clipboard::new();
-    cb.content = text.as_bytes().to_vec().into();
+    cb.content = if compress {
+        compressed.into()
+    } else {
+        raw.to_vec().into()
+    };
+    cb.compress = compress;
     cb.format = ClipboardFormat::Text.into();
     let mut msg = Message::new();
     msg.set_clipboard(cb);
@@ -4767,7 +5927,8 @@ fn write_remote_clipboard(session_handle: &str, text: &str) -> Result<Value, Str
         "success": true,
         "session": session_handle,
         "actualSession": session_id.to_string(),
-        "chars": text.chars().count()
+        "chars": text.chars().count(),
+        "compressed": compress
     }))
 }
 
@@ -4778,15 +5939,16 @@ fn read_remote_clipboard(session_handle: &str) -> Result<Value, String> {
     let peer_id = session.lc.read().unwrap().get_id().to_string();
     let cached = REMOTE_CLIPBOARD_CACHE
         .get()
-        .and_then(|cache| cache.lock().ok())
-        .and_then(|cache| cache.get(&peer_id).cloned());
+        .and_then(|cache| lock_or_recover(cache).get(&peer_id).cloned());
     Ok(json!({
         "success": true,
         "session": session_handle,
         "actualSession": session_id.to_string(),
         "peerId": peer_id,
-        "hasContent": cached.is_some(),
+        "hasContent": cached.as_ref().map(|item| !item.text.is_empty()).unwrap_or(false),
+        "format": cached.as_ref().map(|item| item.format.clone()),
         "text": cached.as_ref().map(|item| item.text.clone()).unwrap_or_default(),
+        "truncated": cached.as_ref().map(|item| item.truncated).unwrap_or(false),
         "updatedAtMs": cached.as_ref().map(|item| item.updated_at_ms).unwrap_or(0)
     }))
 }
@@ -4813,13 +5975,31 @@ fn input_2fa(
 ) -> Result<Value, String> {
     ensure_mcp_enabled()?;
     let session_id = resolve_actual_session_any(session_handle)?;
+    let conn_type = flutter::sessions::get_session_by_session_id(&session_id)
+        .map(|session| session.lc.read().unwrap().conn_type)
+        .ok_or_else(|| format!("unknown session '{session_handle}'"))?;
     flutter_ffi::session_send2fa(session_id, code.to_string(), trust_this_device);
+    if conn_type == ConnType::PORT_FORWARD {
+        let connected = session_snapshot(session_id)
+            .map(|snapshot| snapshot.peer_ready)
+            .unwrap_or(false);
+        return Ok(json!({
+            "success": true,
+            "session": session_handle,
+            "actualSession": session_id.to_string(),
+            "connected": connected,
+            "trustThisDevice": trust_this_device,
+            "note": "Port forward sessions only accept a 2FA code while a forwarded connection is logging in."
+        }));
+    }
     let connected = wait_for_session_ready(session_id, SESSION_READY_TIMEOUT);
+    let terminal_opened = connected && flush_pending_terminal_open(session_id);
     Ok(json!({
         "success": true,
         "session": session_handle,
         "actualSession": session_id.to_string(),
         "connected": connected,
+        "terminalOpened": terminal_opened,
         "trustThisDevice": trust_this_device
     }))
 }

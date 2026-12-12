@@ -262,9 +262,13 @@ pub fn will_session_close_close_session(session_id: SessionID) -> SyncReturn<boo
 }
 
 pub fn session_close(session_id: SessionID) {
+    #[cfg(not(any(target_os = "android", target_os = "ios")))]
+    crate::agent_bridge::purge_session_caches(session_id);
     if let Some(session) = sessions::remove_session_by_session_id(&session_id) {
         let peer_id = session.lc.read().unwrap().get_id().to_string();
         crate::agent_bridge::clear_local_input_lock_for_peer(&peer_id);
+        #[cfg(not(any(target_os = "android", target_os = "ios")))]
+        crate::agent_bridge::purge_peer_caches(&peer_id, session.lc.read().unwrap().conn_type);
         // `release_remote_keys` is not required for mobile platforms in common cases.
         // But we still call it to make the code more stable.
         #[cfg(any(target_os = "android", target_os = "ios"))]
