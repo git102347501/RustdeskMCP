@@ -701,7 +701,7 @@ impl FlutterHandler {
         let mut session_ids = Vec::new();
         let is_multi_session = handlers.len() > 1;
         for (session_id, handler) in handlers.iter() {
-            if handler.event_stream.is_none() {
+            if handler.event_stream.is_none() && !handler.headless {
                 continue;
             }
             if !is_multi_session || handler.displays.is_empty() || handler.displays.contains(&display)
@@ -1542,7 +1542,7 @@ pub fn session_start_(
     let mut is_found = false;
     for s in sessions::get_sessions() {
         if let Some(h) = s.session_handlers.write().unwrap().get_mut(session_id) {
-            is_connected = h.event_stream.is_some();
+            is_connected = h.event_stream.is_some() || h.headless;
             try_send_close_event(&h.event_stream);
             h.event_stream = Some(event_stream);
             is_found = true;
