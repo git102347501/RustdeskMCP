@@ -468,18 +468,26 @@ class _DesktopTabState extends State<DesktopTab>
 
     // hide window on close
     if (isMainWindow) {
-      if (rustDeskWinManager.getActiveWindows().contains(kMainWindowId)) {
-        await rustDeskWinManager.unregisterActiveWindow(kMainWindowId);
-      }
-      // macOS specific workaround, the window is not hiding when in fullscreen.
-      if (isMacOS && await windowManager.isFullScreen()) {
-        await windowManager.setFullScreen(false);
-        await macOSWindowClose(
-          () async => await windowManager.isFullScreen(),
-          mainWindowClose,
-        );
-      } else {
+      final closeToTray =
+          isWindows && bind.mainGetLocalOption(key: kOptionCloseToTray) != 'N';
+      if (closeToTray) {
         await mainWindowClose();
+      } else {
+        await bind.mainSetLocalOption(
+            key: kOptionRequestGracefulExit, value: 'Y');
+        if (rustDeskWinManager.getActiveWindows().contains(kMainWindowId)) {
+          await rustDeskWinManager.unregisterActiveWindow(kMainWindowId);
+        }
+        // macOS specific workaround, the window is not hiding when in fullscreen.
+        if (isMacOS && await windowManager.isFullScreen()) {
+          await windowManager.setFullScreen(false);
+          await macOSWindowClose(
+            () async => await windowManager.isFullScreen(),
+            mainWindowClose,
+          );
+        } else {
+          await mainWindowClose();
+        }
       }
     } else {
       // it's safe to hide the subwindow
@@ -635,14 +643,17 @@ class _DesktopTabState extends State<DesktopTab>
                       child: Row(children: [
                         Offstage(
                           offstage: !showLogo,
-                          child: loadIcon(16),
+                          child: loadIcon(18),
                         ),
                         Offstage(
                             offstage: !showTitle,
-                            child: const Text(
-                              "RustDesk",
-                              style: TextStyle(fontSize: 13),
-                            ).marginOnly(left: 2))
+                            child: Text(
+                              getBrandDisplayName(),
+                              style: const TextStyle(
+                                  fontSize: 13,
+                                  fontWeight: FontWeight.w600,
+                                  letterSpacing: 0.4),
+                            ).marginOnly(left: 6))
                       ]).marginOnly(
                         left: 5,
                         right: 10,
@@ -1468,15 +1479,15 @@ class TabbarTheme extends ThemeExtension<TabbarTheme> {
 
   static const dark = TabbarTheme(
       selectedTabIconColor: MyTheme.accent,
-      unSelectedTabIconColor: Color.fromARGB(255, 30, 65, 98),
+      unSelectedTabIconColor: Color(0xFF38BDF8),
       selectedTextColor: Colors.white,
-      unSelectedTextColor: Color.fromARGB(255, 192, 192, 192),
-      selectedIconColor: Color.fromARGB(255, 192, 192, 192),
-      unSelectedIconColor: Color.fromARGB(255, 255, 255, 255),
-      dividerColor: Color.fromARGB(255, 64, 64, 64),
-      hoverColor: Colors.black26,
-      closeHoverColor: Colors.black,
-      selectedTabBackgroundColor: Colors.black26);
+      unSelectedTextColor: Color(0xFF94A3B8),
+      selectedIconColor: Color(0xFF94A3B8),
+      unSelectedIconColor: Color(0xFFE2E8F0),
+      dividerColor: Color(0xFF1E293B),
+      hoverColor: Color(0xFF1E293B),
+      closeHoverColor: Color(0xFF0F172A),
+      selectedTabBackgroundColor: Color(0xFF151E2E));
 
   @override
   ThemeExtension<TabbarTheme> copyWith({

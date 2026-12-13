@@ -949,33 +949,67 @@ class FfiModel with ChangeNotifier {
     }
   }
 
-  /// Auto-retry check for "Remote desktop is offline" error.
+  /// Auto-retry check for offline / network drop errors on active sessions.
   /// returns true to auto-retry, false otherwise.
   bool shouldAutoRetryOnOffline(
     String type,
     String title,
     String text,
   ) {
-    if (type == 'error' &&
-        title == 'Connection Error' &&
-        text == 'Remote desktop is offline' &&
-        _pi.isSet.isTrue) {
-      // Auto retry for ~30s (server's peer offline threshold) when controlled peer's account changes
-      // (e.g., signout, switch user, login into OS) causes temporary offline via websocket/tcp connection.
-      // The actual wait may exceed 30s (e.g., 20s elapsed + 16s next retry = 36s), which is acceptable
-      // since the controlled side reconnects quickly after account changes.
-      // Uses time-based check instead of _reconnects count because user can manually retry.
-      // https://github.com/rustdesk/rustdesk/discussions/14048
+    if (bind.mainGetLocalOption(key: kOptionAutoReconnectOnDisconnect) == 'N') {
+      return false;
+    }
+    if (type != 'error' || _pi.isSet.isFalse) {
+      return false;
+    }
+    final lowerText = text.toLowerCase();
+    final lowerTitle = title.toLowerCase();
+    const blockedKeywords = [
+      'password',
+      '2fa',
+      'verification',
+      'closed manually',
+      'closed by peer',
+      'disallow',
+      'permission',
+      'denied',
+    ];
+    for (final kw in blockedKeywords) {
+      if (lowerText.contains(kw) || lowerTitle.contains(kw)) {
+        return false;
+      }
+    }
+    const retryableKeywords = [
+      'remote desktop is offline',
+      '10054',
+      '10053',
+      '10051',
+      '10060',
+      '10061',
+      '10065',
+      '11001',
+      'reset',
+      'offline',
+      'timeout',
+      'timed out',
+      'deadline',
+      'eof',
+      'failed to connect',
+      'network',
+      'broken pipe',
+      'relay',
+    ];
+    final isRetryable = retryableKeywords
+        .any((kw) => lowerText.contains(kw) || lowerTitle.contains(kw));
+    if (isRetryable) {
       if (_offlineReconnectStartTime == null) {
-        // First offline, record time and start retry
         _offlineReconnectStartTime = DateTime.now();
         return true;
-      } else {
-        final elapsed =
-            DateTime.now().difference(_offlineReconnectStartTime!).inSeconds;
-        if (elapsed < 30) {
-          return true;
-        }
+      }
+      final elapsed =
+          DateTime.now().difference(_offlineReconnectStartTime!).inSeconds;
+      if (elapsed < 600) {
+        return true;
       }
     }
     return false;
@@ -1016,6 +1050,7 @@ class FfiModel with ChangeNotifier {
   showMsgBox(SessionID sessionId, String type, String title, String text,
       String link, bool hasRetry, OverlayDialogManager dialogManager,
       {bool? hasCancel}) async {
+    hasRetry = hasRetry || shouldAutoRetryOnOffline(type, title, text);
     final noteAllowed = parent.target != null &&
         allowAskForNoteAtEndOfConnection(parent.target, false) &&
         (title == "Connection Error" || type == "restarting");
@@ -1047,7 +1082,7 @@ class FfiModel with ChangeNotifier {
       _timer = Timer(Duration(seconds: _reconnects), () {
         reconnect(dialogManager, sessionId, false);
       });
-      _reconnects *= 2;
+      _reconnects = (_reconnects * 2).clamp(1, 15);
     } else {
       _reconnects = 1;
       _offlineReconnectStartTime = null;

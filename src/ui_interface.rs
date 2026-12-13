@@ -224,6 +224,14 @@ pub fn is_option_fixed(key: &str) -> bool {
 
 #[inline]
 pub fn get_local_option(key: String) -> String {
+    #[cfg(windows)]
+    if key == crate::resilience::OPT_AUTOSTART_ON_BOOT {
+        return if crate::resilience::is_user_autostart_enabled() {
+            "Y".to_owned()
+        } else {
+            "N".to_owned()
+        };
+    }
     crate::get_local_option(&key)
 }
 
@@ -245,7 +253,15 @@ pub fn get_builtin_option(key: &str) -> String {
 
 #[inline]
 pub fn set_local_option(key: String, value: String) {
-    LocalConfig::set_option(key.clone(), value);
+    if key == crate::resilience::OPT_REQUEST_GRACEFUL_EXIT && value == "Y" {
+        crate::resilience::signal_graceful_exit();
+        return;
+    }
+    LocalConfig::set_option(key.clone(), value.clone());
+    #[cfg(windows)]
+    if key == crate::resilience::OPT_AUTOSTART_ON_BOOT {
+        let _ = crate::resilience::sync_user_autostart(value == "Y");
+    }
 }
 
 /// Resolve relative avatar path (e.g. "/avatar/xxx") to absolute URL

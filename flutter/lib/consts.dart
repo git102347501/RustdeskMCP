@@ -115,6 +115,11 @@ const String kOptionEnableTunnel = "enable-tunnel";
 const String kOptionEnableRemoteRestart = "enable-remote-restart";
 const String kOptionEnableBlockInput = "enable-block-input";
 const String kOptionEnableMcpServer = "enable-mcp-server";
+const String kOptionAutostartOnBoot = "autostart-on-boot";
+const String kOptionCloseToTray = "close-to-tray";
+const String kOptionEnableCrashRecovery = "enable-crash-recovery";
+const String kOptionAutoReconnectOnDisconnect = "auto-reconnect-on-disconnect";
+const String kOptionRequestGracefulExit = "__request-graceful-exit";
 const String kOptionAllowRemoteConfigModification =
     "allow-remote-config-modification";
 const String kOptionVerificationMethod = "verification-method";

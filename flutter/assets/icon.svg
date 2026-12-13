@@ -1,1 +1,26 @@
-<svg xmlns="http://www.w3.org/2000/svg" xmlns:xlink="http://www.w3.org/1999/xlink" xml:space="preserve" viewBox="66.993 897.484 26 26"><linearGradient id="a" x1=".148" x2=".845" y1=".851" y2=".154" gradientTransform="matrix(26.301 0 0 26.331 90.674 911.757)" gradientUnits="userSpaceOnUse"><stop offset="0" stop-color="#0071ff"/><stop offset="1" stop-color="#00bfe1"/></linearGradient><defs><linearGradient xlink:href="#a" id="b" x1=".148" x2=".845" y1=".851" y2=".154" gradientTransform="matrix(26.00048 0 0 25.99935 66.993 897.485)" gradientUnits="userSpaceOnUse"/></defs><path fill="url(#b)" d="m89.318 903.552-2.135 2.122c-.376.337-.558.879-.347 1.337 1.422 2.976.882 6.524-1.452 8.856-2.335 2.331-5.887 2.87-8.866 1.449-.439-.197-.954-.03-1.292.312l-2.17 2.167a1.154 1.154 0 0 0 .208 1.81 13.005 13.005 0 0 0 15.91-1.912 12.97 12.97 0 0 0 1.956-15.887 1.154 1.154 0 0 0-1.812-.254zm-18.467-2.305a12.969 12.969 0 0 0-2.02 15.885 1.154 1.154 0 0 0 1.812.254l2.124-2.11c.385-.336.572-.884.359-1.348-1.423-2.976-.884-6.524 1.451-8.856 2.334-2.332 5.887-2.871 8.866-1.45.434.194.942.033 1.281-.3l2.182-2.18a1.152 1.152 0 0 0-.208-1.81 13.009 13.009 0 0 0-15.893 1.973z"/></svg>
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 128 128">
+  <defs>
+    <linearGradient id="bgGrad" x1="0" y1="0" x2="0" y2="1">
+      <stop offset="0%" stop-color="#0B1120"/>
+      <stop offset="100%" stop-color="#162238"/>
+    </linearGradient>
+    <linearGradient id="hexGrad" x1="0" y1="0" x2="1" y2="1">
+      <stop offset="0%" stop-color="#38BDF8"/>
+      <stop offset="50%" stop-color="#0EA5E9"/>
+      <stop offset="100%" stop-color="#2563EB"/>
+    </linearGradient>
+  </defs>
+  <rect x="7" y="7" width="114" height="114" rx="28" fill="url(#bgGrad)" stroke="#1E3A5F" stroke-width="2.5"/>
+  <polygon points="100.6,85.1 64,106.2 27.4,85.1 27.4,42.9 64,21.8 100.6,42.9"
+           fill="none" stroke="url(#hexGrad)" stroke-width="7.4" stroke-linejoin="round"/>
+  <polygon points="82.9,74.9 64,85.8 45.1,74.9 45.1,53.1 64,42.2 82.9,53.1"
+           fill="none" stroke="url(#hexGrad)" stroke-width="5.4" stroke-linejoin="round"/>
+  <line x1="82.9" y1="74.9" x2="100.6" y2="85.1" stroke="url(#hexGrad)" stroke-width="5.2" stroke-linecap="round"/>
+  <line x1="27.4" y1="85.1" x2="45.1" y2="74.9" stroke="url(#hexGrad)" stroke-width="5.2" stroke-linecap="round"/>
+  <line x1="64" y1="42.2" x2="64" y2="21.8" stroke="url(#hexGrad)" stroke-width="5.2" stroke-linecap="round"/>
+  <circle cx="100.6" cy="85.1" r="4.6" fill="#38BDF8"/>
+  <circle cx="27.4" cy="85.1" r="4.6" fill="#38BDF8"/>
+  <circle cx="64" cy="21.8" r="4.6" fill="#38BDF8"/>
+  <circle cx="64" cy="64" r="8.7" fill="#38BDF8"/>
+  <circle cx="64" cy="64" r="4.1" fill="#F0F9FF"/>
+</svg>

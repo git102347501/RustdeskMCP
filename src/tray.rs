@@ -23,6 +23,7 @@ pub fn start_tray() {
 }
 
 fn make_tray() -> hbb_common::ResultType<()> {
+    crate::resilience::init_tray_process_guardian();
     // https://github.com/tauri-apps/tray-icon/blob/dev/examples/tao.rs
     use hbb_common::anyhow::Context;
     use tao::event_loop::{ControlFlow, EventLoopBuilder};
@@ -57,30 +58,34 @@ fn make_tray() -> hbb_common::ResultType<()> {
     let hide_stop_service = crate::ui_interface::get_builtin_option(
         hbb_common::config::keys::OPTION_HIDE_STOP_SERVICE,
     ) == "Y";
-    // The tray icon is only shown when the service is running, so we don't need to check
-    // the `stop-service` option here.
-    let quit_i = if !hide_stop_service {
+    #[cfg(windows)]
+    let has_running_service = crate::platform::is_self_service_running();
+    #[cfg(not(windows))]
+    let has_running_service = true;
+    let stop_svc_i = if !hide_stop_service && has_running_service {
         Some(MenuItem::new(translate("Stop service".to_owned()), true, None))
     } else {
         None
     };
     let open_i = MenuItem::new(translate("Open".to_owned()), true, None);
-    if let Some(quit_i) = &quit_i {
-        tray_menu.append_items(&[&open_i, quit_i]).ok();
+    let quit_app_i = MenuItem::new(translate("Quit".to_owned()), true, None);
+    if let Some(stop_svc_i) = &stop_svc_i {
+        tray_menu.append_items(&[&open_i, stop_svc_i, &quit_app_i]).ok();
     } else {
-        tray_menu.append_items(&[&open_i]).ok();
+        tray_menu.append_items(&[&open_i, &quit_app_i]).ok();
     }
     let tooltip = |count: usize| {
+        let brand = translate("brand_app_name".to_owned());
         if count == 0 {
             format!(
-                "{} {}",
-                crate::get_app_name(),
+                "{} - {}",
+                brand,
                 translate("Service is running".to_owned()),
             )
         } else {
             format!(
                 "{} - {}\n{}",
-                crate::get_app_name(),
+                brand,
                 translate("Ready".to_owned()),
                 translate("{".to_string() + &format!("{count}") + "} sessions"),
             )
@@ -102,6 +107,10 @@ fn make_tray() -> hbb_common::ResultType<()> {
         crate::platform::macos::handle_application_should_open_untitled_file();
         #[cfg(target_os = "windows")]
         {
+            if crate::resilience::show_existing_main_window() {
+                return;
+            }
+            crate::resilience::reset_graceful_exit();
             // Do not use "start uni link" way, it may not work on some Windows, and pop out error
             // dialog, I found on one user's desktop, but no idea why, Windows is shit.
             // Use `run_me` instead.
@@ -168,22 +177,17 @@ fn make_tray() -> hbb_common::ResultType<()> {
         }
 
         if let Ok(event) = menu_channel.try_recv() {
-            if let Some(quit_i) = &quit_i {
-                if event.id == quit_i.id() {
-                    /* failed in windows, seems no permission to check system process
-                    if !crate::check_process("--server", false) {
-                        *control_flow = ControlFlow::Exit;
-                        return;
-                    }
-                    */
+            if event.id == quit_app_i.id() {
+                crate::resilience::signal_graceful_exit();
+                *control_flow = ControlFlow::Exit;
+            } else if event.id == open_i.id() {
+                open_func();
+            } else if let Some(stop_svc_i) = &stop_svc_i {
+                if event.id == stop_svc_i.id() {
                     if !crate::platform::uninstall_service(false, false) {
                         *control_flow = ControlFlow::Exit;
                     }
-                } else if event.id == open_i.id() {
-                    open_func();
                 }
-            } else if event.id == open_i.id() {
-                open_func();
             }
         }
 

@@ -74,12 +74,7 @@ class DesktopSettingPage extends StatefulWidget {
         bind.mainGetBuildinOption(key: kOptionHideNetworkSetting) != 'Y')
       SettingsTabKey.network,
     if (!bind.isIncomingOnly()) SettingsTabKey.display,
-    if (!isWeb && !bind.isIncomingOnly() && bind.pluginFeatureIsEnabled())
-      SettingsTabKey.plugin,
     if (!bind.isDisableAccount()) SettingsTabKey.account,
-    if (isWindows &&
-        bind.mainGetBuildinOption(key: kOptionHideRemotePrinterSetting) != 'Y')
-      SettingsTabKey.printer,
     SettingsTabKey.about,
   ];
 
@@ -414,6 +409,7 @@ class _GeneralState extends State<_General> {
     return ListView(
       controller: scrollController,
       children: [
+        if (isWindows) resilienceCard(),
         if (!isWeb) service(),
         theme(),
         _Card(title: 'Language', children: [language()]),
@@ -424,6 +420,51 @@ class _GeneralState extends State<_General> {
         other()
       ],
     ).marginOnly(bottom: _kListViewBottomMargin);
+  }
+
+  Widget resilienceCard() {
+    return _Card(title: 'Startup & Resilience', children: [
+      _OptionCheckBox(
+        context,
+        'Start on boot (silent to tray)',
+        kOptionAutostartOnBoot,
+        isServer: false,
+        optGetter: () =>
+            bind.mainGetLocalOption(key: kOptionAutostartOnBoot) == 'Y',
+        optSetter: (k, v) async =>
+            await bind.mainSetLocalOption(key: k, value: v ? 'Y' : 'N'),
+      ),
+      _OptionCheckBox(
+        context,
+        'Minimize to system tray on close',
+        kOptionCloseToTray,
+        isServer: false,
+        optGetter: () => bind.mainGetLocalOption(key: kOptionCloseToTray) != 'N',
+        optSetter: (k, v) async =>
+            await bind.mainSetLocalOption(key: k, value: v ? 'Y' : 'N'),
+      ),
+      _OptionCheckBox(
+        context,
+        'Auto-recover background process after crash or accidental kill',
+        kOptionEnableCrashRecovery,
+        isServer: false,
+        optGetter: () =>
+            bind.mainGetLocalOption(key: kOptionEnableCrashRecovery) != 'N',
+        optSetter: (k, v) async =>
+            await bind.mainSetLocalOption(key: k, value: v ? 'Y' : 'N'),
+      ),
+      _OptionCheckBox(
+        context,
+        'Auto-reconnect active sessions after network drop',
+        kOptionAutoReconnectOnDisconnect,
+        isServer: false,
+        optGetter: () =>
+            bind.mainGetLocalOption(key: kOptionAutoReconnectOnDisconnect) !=
+            'N',
+        optSetter: (k, v) async =>
+            await bind.mainSetLocalOption(key: k, value: v ? 'Y' : 'N'),
+      ),
+    ]);
   }
 
   Widget theme() {
@@ -482,7 +523,6 @@ class _GeneralState extends State<_General> {
   }
 
   Widget other() {
-    final showAutoUpdate = isWindows && bind.mainIsInstalled();
     final children = <Widget>[
       if (!isWeb && !bind.isIncomingOnly())
         _OptionCheckBox(context, 'Confirm before closing multiple tabs',
@@ -528,20 +568,6 @@ class _GeneralState extends State<_General> {
               kOptionD3DRender,
               isServer: false,
             ),
-          ),
-        if (!isWeb && !bind.isCustomClient())
-          _OptionCheckBox(
-            context,
-            'Check for software update on startup',
-            kOptionEnableCheckUpdate,
-            isServer: false,
-          ),
-        if (showAutoUpdate)
-          _OptionCheckBox(
-            context,
-            'Auto update',
-            kOptionAllowAutoUpdate,
-            isServer: true,
           ),
         if (isWindows && !bind.isOutgoingOnly())
           _OptionCheckBox(
@@ -1045,8 +1071,6 @@ class _SafetyState extends State<_Safety> with AutomaticKeepAliveClientMixin {
                 enabled: enabled, fakeValue: fakeValue),
             _OptionCheckBox(context, 'Enable audio', kOptionEnableAudio,
                 enabled: enabled, fakeValue: fakeValue),
-            _OptionCheckBox(context, 'Enable camera', kOptionEnableCamera,
-                enabled: enabled, fakeValue: fakeValue),
             _OptionCheckBox(context, 'Enable terminal', kOptionEnableTerminal,
                 enabled: enabled, fakeValue: fakeValue),
             _OptionCheckBox(
@@ -1246,8 +1270,6 @@ class _SafetyState extends State<_Safety> with AutomaticKeepAliveClientMixin {
     bool enabled = !locked;
     return _Card(title: 'Security', children: [
       shareRdp(context, enabled),
-      _OptionCheckBox(context, 'Deny LAN discovery', 'enable-lan-discovery',
-          reverse: true, enabled: enabled),
       ...directIp(context),
       whitelist(),
       ...autoDisconnect(context),
@@ -2380,15 +2402,49 @@ class _AboutState extends State<_About> {
       final fingerprint = data['fingerprint'].toString();
       const linkStyle = TextStyle(decoration: TextDecoration.underline);
       final scrollController = ScrollController();
+      final isDark = Theme.of(context).brightness == Brightness.dark;
+      final noticeBg =
+          isDark ? const Color(0xFF0F172A) : const Color(0xFFF8FAFC);
+      final noticeBorder =
+          MyTheme.color(context).border ?? const Color(0xFF263449);
       return SingleChildScrollView(
         controller: scrollController,
-        child: _Card(title: translate('About RustDesk'), children: [
+        child: _Card(title: translate('About FengChao Remote'), children: [
           Column(
             crossAxisAlignment: CrossAxisAlignment.start,
             children: [
-              const SizedBox(
-                height: 8.0,
+              const SizedBox(height: 8.0),
+              Row(
+                children: [
+                  loadIcon(40),
+                  const SizedBox(width: 12),
+                  Column(
+                    crossAxisAlignment: CrossAxisAlignment.start,
+                    children: [
+                      Text(
+                        getBrandDisplayName(),
+                        style: const TextStyle(
+                          fontSize: 18,
+                          fontWeight: FontWeight.w700,
+                        ),
+                      ),
+                      const SizedBox(height: 2),
+                      Text(
+                        translate('brand_subtitle'),
+                        style: TextStyle(
+                          fontSize: 12,
+                          color: Theme.of(context)
+                              .textTheme
+                              .bodySmall
+                              ?.color
+                              ?.withOpacity(0.65),
+                        ),
+                      ),
+                    ],
+                  ),
+                ],
               ),
+              const SizedBox(height: 14.0),
               SelectionArea(
                   child: Text('${translate('Version')}: $version')
                       .marginSymmetric(vertical: 4.0)),
@@ -2399,48 +2455,50 @@ class _AboutState extends State<_About> {
                 SelectionArea(
                     child: Text('${translate('Fingerprint')}: $fingerprint')
                         .marginSymmetric(vertical: 4.0)),
-              InkWell(
-                  onTap: () {
-                    launchUrlString('https://rustdesk.com/privacy.html');
-                  },
-                  child: Text(
-                    translate('Privacy Statement'),
-                    style: linkStyle,
-                  ).marginSymmetric(vertical: 4.0)),
-              InkWell(
-                  onTap: () {
-                    launchUrlString('https://rustdesk.com');
-                  },
-                  child: Text(
-                    translate('Website'),
-                    style: linkStyle,
-                  ).marginSymmetric(vertical: 4.0)),
+              const SizedBox(height: 10.0),
               Container(
-                decoration: const BoxDecoration(color: Color(0xFF2c8cff)),
-                padding:
-                    const EdgeInsets.symmetric(vertical: 24, horizontal: 8),
+                width: double.infinity,
+                decoration: BoxDecoration(
+                  color: noticeBg,
+                  borderRadius: BorderRadius.circular(10),
+                  border: Border.all(color: noticeBorder),
+                ),
+                padding: const EdgeInsets.all(14),
                 child: SelectionArea(
-                    child: Row(
-                  children: [
-                    Expanded(
-                      child: Column(
-                        crossAxisAlignment: CrossAxisAlignment.start,
-                        children: [
-                          Text(
-                            'Copyright © ${DateTime.now().toString().substring(0, 4)} Purslane Ltd.\n$license',
-                            style: const TextStyle(color: Colors.white),
-                          ),
-                          Text(
-                            translate('Slogan_tip'),
-                            style: TextStyle(
-                                fontWeight: FontWeight.w800,
-                                color: Colors.white),
-                          )
-                        ],
+                  child: Column(
+                    crossAxisAlignment: CrossAxisAlignment.start,
+                    children: [
+                      Text(
+                        translate('agpl_compliance_notice'),
+                        style: const TextStyle(height: 1.45, fontSize: 13),
                       ),
-                    ),
-                  ],
-                )),
+                      const SizedBox(height: 8),
+                      Text(
+                        'Copyright © 2025 Purslane Ltd.\n$license',
+                        style: TextStyle(
+                          fontSize: 12,
+                          height: 1.4,
+                          color: Theme.of(context)
+                              .textTheme
+                              .bodySmall
+                              ?.color
+                              ?.withOpacity(0.75),
+                        ),
+                      ),
+                      const SizedBox(height: 8),
+                      InkWell(
+                        onTap: () {
+                          launchUrlString(
+                              'https://www.gnu.org/licenses/agpl-3.0.html');
+                        },
+                        child: Text(
+                          translate('View GNU AGPL-3.0 License'),
+                          style: linkStyle.copyWith(color: MyTheme.accent),
+                        ),
+                      ),
+                    ],
+                  ),
+                ),
               ).marginSymmetric(vertical: 4.0)
             ],
           ).marginOnly(left: _kContentHMargin)

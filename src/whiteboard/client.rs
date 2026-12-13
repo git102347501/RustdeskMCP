@@ -39,7 +39,9 @@ pub fn get_key_cursor(conn_id: i32) -> String {
     format!("{}-cursor", conn_id)
 }
 
+#[allow(unreachable_code)]
 pub fn register_whiteboard(k: String) {
+    return;
     std::thread::spawn(|| {
         allow_err!(start_whiteboard_());
     });
@@ -81,7 +83,9 @@ pub fn unregister_whiteboard(k: String) {
     }
 }
 
+#[allow(unreachable_code)]
 pub fn update_whiteboard(k: String, e: CustomEvent) {
+    return;
     let mut conns = CONNS.write().unwrap();
     let Some(conn) = conns.get_mut(&k) else {
         return;

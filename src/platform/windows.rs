@@ -511,7 +511,27 @@ fn service_main(arguments: Vec<OsString>) {
     }
 }
 
+fn ensure_service_recovery_policy() {
+    let app_name = crate::get_app_name();
+    let _ = std::process::Command::new("sc")
+        .args([
+            "failure",
+            &app_name,
+            "reset=",
+            "60",
+            "actions=",
+            "restart/3000/restart/3000/restart/5000",
+        ])
+        .creation_flags(winapi::um::winbase::CREATE_NO_WINDOW)
+        .status();
+    let _ = std::process::Command::new("sc")
+        .args(["failureflag", &app_name, "1"])
+        .creation_flags(winapi::um::winbase::CREATE_NO_WINDOW)
+        .status();
+}
+
 pub fn start_os_service() {
+    ensure_service_recovery_policy();
     if let Err(e) =
         windows_service::service_dispatcher::start(crate::get_app_name(), ffi_service_main)
     {
@@ -3488,6 +3508,8 @@ if exist \"%PROGRAMDATA%\\Microsoft\\Windows\\Start Menu\\Programs\\Startup\\{ap
     } else {
         format!("
 sc create {app_name} binpath= \"\\\"{exe}\\\" --service\" start= auto DisplayName= \"{app_name} Service\"
+sc failure {app_name} reset= 60 actions= restart/3000/restart/3000/restart/5000
+sc failureflag {app_name} 1
 sc start {app_name}
 ",
     app_name = crate::get_app_name())

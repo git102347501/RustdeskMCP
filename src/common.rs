@@ -122,10 +122,66 @@ impl Drop for SimpleCallOnReturn {
     }
 }
 
+pub const DEFAULT_BRAND_APP_NAME: &str = "FengChaoRemote";
+
+#[cfg(windows)]
+fn migrate_legacy_mcp_config_if_needed(app_name: &str) {
+    if !app_name.eq_ignore_ascii_case(DEFAULT_BRAND_APP_NAME) {
+        return;
+    }
+    let Some(appdata) = std::env::var_os("APPDATA") else {
+        return;
+    };
+    let base = std::path::PathBuf::from(appdata);
+    let legacy_dir = base.join("RustDeskMCP").join("config");
+    if !legacy_dir.is_dir() {
+        return;
+    }
+    let target_dir = base.join(DEFAULT_BRAND_APP_NAME).join("config");
+    let target_v2 = target_dir.join(format!("{DEFAULT_BRAND_APP_NAME}2.toml"));
+    if target_v2.exists() {
+        return;
+    }
+    let target_peers = target_dir.join("peers");
+    if std::fs::create_dir_all(&target_peers).is_err() {
+        return;
+    }
+    let file_pairs = [
+        ("RustDeskMCP.toml", format!("{DEFAULT_BRAND_APP_NAME}.toml")),
+        ("RustDeskMCP2.toml", format!("{DEFAULT_BRAND_APP_NAME}2.toml")),
+        (
+            "RustDeskMCP_local.toml",
+            format!("{DEFAULT_BRAND_APP_NAME}_local.toml"),
+        ),
+    ];
+    for (src_name, dst_name) in file_pairs {
+        let src = legacy_dir.join(src_name);
+        let dst = target_dir.join(dst_name);
+        if src.is_file() && !dst.exists() {
+            let _ = std::fs::copy(&src, &dst);
+        }
+    }
+    let legacy_peers = legacy_dir.join("peers");
+    if let Ok(entries) = std::fs::read_dir(&legacy_peers) {
+        for entry in entries.flatten() {
+            let src = entry.path();
+            if src.extension().and_then(|e| e.to_str()) == Some("toml") && src.is_file() {
+                if let Some(file_name) = src.file_name() {
+                    let dst = target_peers.join(file_name);
+                    if !dst.exists() {
+                        let _ = std::fs::copy(&src, &dst);
+                    }
+                }
+            }
+        }
+    }
+}
+
 pub fn pre_global_init_app_name() {
     let app_name = std::env::var(MCP_APP_NAME_ENV_KEY)
         .ok()
-        .filter(|value| !value.trim().is_empty())
+        .map(|value| value.trim().to_string())
+        .filter(|value| !value.is_empty())
         .or_else(|| {
             std::env::current_exe()
                 .ok()
@@ -135,11 +191,14 @@ pub fn pre_global_init_app_name() {
                         .map(|stem| stem.to_string())
                 })
                 .filter(|name| name.eq_ignore_ascii_case("RustDeskMCP"))
-        });
-    let Some(app_name) = app_name else {
-        return;
-    };
-    *hbb_common::config::APP_NAME.write().unwrap() = app_name.clone();
+                .map(|_| "RustDeskMCP".to_string())
+        })
+        .unwrap_or_else(|| DEFAULT_BRAND_APP_NAME.to_string());
+    #[cfg(windows)]
+    migrate_legacy_mcp_config_if_needed(&app_name);
+    *hbb_common::config::APP_NAME
+        .write()
+        .unwrap_or_else(|e| e.into_inner()) = app_name.clone();
     if std::env::var(PORTABLE_APPNAME_RUNTIME_ENV_KEY)
         .ok()
         .filter(|value| !value.trim().is_empty())

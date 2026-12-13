@@ -92,7 +92,11 @@ int APIENTRY wWinMain(_In_ HINSTANCE instance, _In_opt_ HINSTANCE prev,
       } else {
         // Not called with arguments, or just open the app shortcut on desktop.
         // So we just show the main window instead.
-        ::ShowWindow(hwnd, SW_NORMAL);
+        if (::IsIconic(hwnd)) {
+          ::ShowWindow(hwnd, SW_RESTORE);
+        } else {
+          ::ShowWindow(hwnd, SW_SHOW);
+        }
         ::SetForegroundWindow(hwnd);
       }
       return EXIT_FAILURE;

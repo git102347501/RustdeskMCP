@@ -1,13 +1,15 @@
-name: Build RustDeskMCP Windows x64
+name: Build FengChaoRemote Windows x64
 
 on:
   workflow_dispatch:
   push:
     branches:
       - main
+      - "feat/**"
     paths:
       - "src/**"
       - "flutter/**"
+      - "res/**"
       - "Cargo.toml"
       - "Cargo.lock"
       - ".github/workflows/build-windows-mcp.yml"
@@ -122,30 +124,31 @@ jobs:
         run: |
           $VCPKG_ROOT/vcpkg install --triplet x64-windows-static --x-install-root="$VCPKG_ROOT/installed"
 
-      - name: Run agent_bridge unit tests
+      - name: Run agent_bridge and resilience unit tests
         run: |
           cargo test --features flutter agent_bridge:: -- --nocapture
+          cargo test --features flutter resilience:: -- --nocapture
 
-      - name: Build RustDeskMCP Windows release
+      - name: Build FengChaoRemote Windows release
         run: |
           python3 .\build.py --portable --hwcodec --flutter --vram --skip-portable-pack
-          mv ./flutter/build/windows/x64/runner/Release ./RustDeskMCP
-          if (Test-Path ./RustDeskMCP/rustdesk.exe) {
-            Rename-Item -Path ./RustDeskMCP/rustdesk.exe -NewName RustDeskMCP.exe
+          mv ./flutter/build/windows/x64/runner/Release ./FengChaoRemote
+          if (Test-Path ./FengChaoRemote/rustdesk.exe) {
+            Rename-Item -Path ./FengChaoRemote/rustdesk.exe -NewName FengChaoRemote.exe
           }
 
       - name: Download RustDeskTempTopMostWindow artifacts
         uses: actions/download-artifact@v4
         with:
           name: topmostwindow-artifacts
-          path: "./RustDeskMCP"
+          path: "./FengChaoRemote"
 
-      - name: Package RustDeskMCP Windows zip
+      - name: Package FengChaoRemote Windows zip
         run: |
-          Compress-Archive -Path ./RustDeskMCP/* -DestinationPath ./RustDeskMCP-windows-x64.zip -Force
+          Compress-Archive -Path ./FengChaoRemote/* -DestinationPath ./FengChaoRemote-windows-x64.zip -Force
 
-      - name: Upload RustDeskMCP Windows artifact
+      - name: Upload FengChaoRemote Windows artifact
         uses: actions/upload-artifact@v4
         with:
-          name: RustDeskMCP-windows-x64
-          path: ./RustDeskMCP-windows-x64.zip
+          name: FengChaoRemote-windows-x64
+          path: ./FengChaoRemote-windows-x64.zip

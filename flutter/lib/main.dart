@@ -135,7 +135,6 @@ Future<void> initEnv(String appType) async {
 void runMainApp(bool startService) async {
   // register uni links
   await initEnv(kAppTypeMain);
-  checkUpdate();
   // trigger connection status updater
   await bind.mainCheckConnectStatus();
   if (startService) {
@@ -159,10 +158,12 @@ void runMainApp(bool startService) async {
   windowManager.waitUntilReadyToShow(windowOptions, () async {
     // Restore the location of the main window before window hide or show.
     await restoreWindowPosition(WindowType.Main);
-    // Check the startup argument, if we successfully handle the argument, we keep the main window hidden.
+    // Check the startup argument, if we successfully handle the argument or started with --silent, we keep the main window hidden.
     final handledByUniLinks = await initUniLinks();
-    debugPrint("handled by uni links: $handledByUniLinks");
-    if (handledByUniLinks || handleUriLink(cmdArgs: kBootArgs)) {
+    final isSilentBoot = kBootArgs.contains('--silent');
+    debugPrint("handled by uni links: $handledByUniLinks, silent: $isSilentBoot");
+    if (handledByUniLinks || handleUriLink(cmdArgs: kBootArgs) || isSilentBoot) {
+      rustDeskWinManager.registerActiveWindow(kWindowMainId);
       windowManager.hide();
     } else {
       windowManager.show();
