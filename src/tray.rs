@@ -176,9 +176,23 @@ fn make_tray() -> hbb_common::ResultType<()> {
             }
         }
 
+        #[cfg(windows)]
+        if crate::resilience::is_graceful_exit_signaled()
+            && !crate::platform::is_self_service_running()
+        {
+            *control_flow = ControlFlow::Exit;
+            return;
+        }
+
         if let Ok(event) = menu_channel.try_recv() {
             if event.id == quit_app_i.id() {
                 crate::resilience::signal_graceful_exit();
+                for _ in 0..20 {
+                    if !crate::resilience::is_main_process_alive() {
+                        break;
+                    }
+                    std::thread::sleep(std::time::Duration::from_millis(50));
+                }
                 *control_flow = ControlFlow::Exit;
             } else if event.id == open_i.id() {
                 open_func();

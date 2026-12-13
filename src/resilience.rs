@@ -78,11 +78,10 @@ mod win_impl {
         um::{
             handleapi::CloseHandle,
             synchapi::{
-                CreateEventW, CreateMutexW, OpenEventW, OpenMutexW, ResetEvent, SetEvent,
-                WaitForSingleObject,
+                CreateEventW, CreateMutexW, OpenMutexW, ResetEvent, SetEvent, WaitForSingleObject,
             },
             winbase::WAIT_OBJECT_0,
-            winnt::{EVENT_MODIFY_STATE, HANDLE, SYNCHRONIZE},
+            winnt::{HANDLE, SYNCHRONIZE},
             winuser::{FindWindowW, IsIconic, SetForegroundWindow, ShowWindow, SW_RESTORE, SW_SHOW},
         },
     };
@@ -108,6 +107,7 @@ mod win_impl {
     lazy_static::lazy_static! {
         static ref MAIN_MUTEX: Mutex<Option<OwnedHandle>> = Mutex::new(None);
         static ref TRAY_MUTEX: Mutex<Option<OwnedHandle>> = Mutex::new(None);
+        static ref GRACEFUL_EXIT_EVENT: Mutex<Option<OwnedHandle>> = Mutex::new(None);
     }
     static MAIN_GUARDIAN_STARTED: AtomicBool = AtomicBool::new(false);
     static TRAY_GUARDIAN_STARTED: AtomicBool = AtomicBool::new(false);
@@ -176,51 +176,41 @@ mod win_impl {
         }
     }
 
-    pub fn signal_graceful_exit() {
-        let name = graceful_exit_event_name();
-        let wide = crate::platform::wide_string(&name);
-        let handle = unsafe { OpenEventW(EVENT_MODIFY_STATE | SYNCHRONIZE, FALSE, wide.as_ptr()) };
-        if !handle.is_null() {
-            let guard = OwnedHandle(handle);
-            unsafe {
-                SetEvent(guard.0);
-            }
-            return;
+    fn ensure_graceful_exit_event_handle() -> Option<HANDLE> {
+        let mut guard = GRACEFUL_EXIT_EVENT
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        if guard.is_none() {
+            *guard = create_manual_reset_event(&graceful_exit_event_name());
         }
-        if let Some(guard) = create_manual_reset_event(&name) {
+        guard.as_ref().map(|h| h.0)
+    }
+
+    pub fn is_main_process_alive() -> bool {
+        is_named_mutex_alive(&main_mutex_name())
+    }
+
+    pub fn signal_graceful_exit() {
+        if let Some(handle) = ensure_graceful_exit_event_handle() {
             unsafe {
-                SetEvent(guard.0);
+                SetEvent(handle);
             }
         }
     }
 
     pub fn reset_graceful_exit() {
-        let name = graceful_exit_event_name();
-        let wide = crate::platform::wide_string(&name);
-        let handle = unsafe { OpenEventW(EVENT_MODIFY_STATE | SYNCHRONIZE, FALSE, wide.as_ptr()) };
-        if !handle.is_null() {
-            let guard = OwnedHandle(handle);
+        if let Some(handle) = ensure_graceful_exit_event_handle() {
             unsafe {
-                ResetEvent(guard.0);
-            }
-            return;
-        }
-        if let Some(guard) = create_manual_reset_event(&name) {
-            unsafe {
-                ResetEvent(guard.0);
+                ResetEvent(handle);
             }
         }
     }
 
     pub fn is_graceful_exit_signaled() -> bool {
-        let name = graceful_exit_event_name();
-        let wide = crate::platform::wide_string(&name);
-        let handle = unsafe { OpenEventW(SYNCHRONIZE, FALSE, wide.as_ptr()) };
-        if handle.is_null() {
+        let Some(handle) = ensure_graceful_exit_event_handle() else {
             return false;
-        }
-        let guard = OwnedHandle(handle);
-        unsafe { WaitForSingleObject(guard.0, 0) == WAIT_OBJECT_0 }
+        };
+        unsafe { WaitForSingleObject(handle, 0) == WAIT_OBJECT_0 }
     }
 
     pub fn is_user_autostart_enabled() -> bool {
@@ -294,13 +284,13 @@ mod win_impl {
             .spawn(move || {
                 let mut tick: u32 = 0;
                 loop {
-                    std::thread::sleep(Duration::from_millis(500));
+                    std::thread::sleep(Duration::from_millis(250));
                     if is_graceful_exit_signaled() {
                         crate::portable_service::client::drop_portable_service_shared_memory();
                         std::process::exit(0);
                     }
                     tick = tick.wrapping_add(1);
-                    if tick % 8 == 0 {
+                    if tick % 16 == 0 {
                         let crash_recovery = LocalConfig::get_option(OPT_CRASH_RECOVERY) != "N";
                         let hide_tray = crate::ui_interface::get_builtin_option(
                             hbb_common::config::keys::OPTION_HIDE_TRAY,
@@ -328,7 +318,7 @@ mod win_impl {
         if let Some(mutex) = create_named_mutex(&tray_mutex_name()) {
             *TRAY_MUTEX.lock().unwrap_or_else(|e| e.into_inner()) = Some(mutex);
         }
-        let _ = create_manual_reset_event(&graceful_exit_event_name());
+        let _ = ensure_graceful_exit_event_handle();
 
         let _ = std::thread::Builder::new()
             .name("fengchao-tray-guardian".to_string())
@@ -387,6 +377,9 @@ mod win_impl {
     pub fn is_graceful_exit_signaled() -> bool {
         false
     }
+    pub fn is_main_process_alive() -> bool {
+        false
+    }
     pub fn is_user_autostart_enabled() -> bool {
         false
     }
@@ -403,8 +396,8 @@ mod win_impl {
 
 pub use win_impl::{
     ensure_autostart_on_main_boot, init_main_process_guardian, init_tray_process_guardian,
-    is_graceful_exit_signaled, is_user_autostart_enabled, reset_graceful_exit,
-    show_existing_main_window, signal_graceful_exit, sync_user_autostart,
+    is_graceful_exit_signaled, is_main_process_alive, is_user_autostart_enabled,
+    reset_graceful_exit, show_existing_main_window, signal_graceful_exit, sync_user_autostart,
 };
 
 #[cfg(test)]
@@ -434,5 +427,16 @@ mod tests {
 
         // Once t0 expires at t0 + 60s, one slot frees up
         assert!(limiter.allow_at(t0 + Duration::from_secs(60)));
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn test_graceful_exit_event_persists_across_calls() {
+        reset_graceful_exit();
+        assert!(!is_graceful_exit_signaled());
+        signal_graceful_exit();
+        assert!(is_graceful_exit_signaled());
+        reset_graceful_exit();
+        assert!(!is_graceful_exit_signaled());
     }
 }
