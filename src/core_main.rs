@@ -365,6 +365,26 @@ pub fn core_main() -> Option<Vec<String>> {
                 crate::tray::start_tray();
             }
             return None;
+        } else if args[0] == "--mcp-headless" {
+            #[cfg(all(
+                feature = "flutter",
+                not(any(target_os = "android", target_os = "ios"))
+            ))]
+            {
+                log::info!("start --mcp-headless");
+                let config_dir = hbb_common::config::Config::file()
+                    .parent()
+                    .map(|p| p.to_string_lossy().to_string())
+                    .unwrap_or_default();
+                if !config_dir.is_empty() {
+                    *hbb_common::config::APP_DIR
+                        .write()
+                        .unwrap_or_else(|e| e.into_inner()) = config_dir;
+                }
+                crate::flutter::async_tasks::start_flutter_async_runner();
+                crate::agent_bridge::run_headless_server_blocking();
+            }
+            return None;
         } else if args[0] == "--install-service" {
             log::info!("start --install-service");
             crate::platform::install_service();

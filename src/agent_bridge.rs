@@ -30,7 +30,7 @@ use std::{
     path::{Path, PathBuf},
     str::FromStr,
     sync::{
-        atomic::{AtomicI32, AtomicU64, AtomicUsize, Ordering},
+        atomic::{AtomicBool, AtomicI32, AtomicU64, AtomicUsize, Ordering},
         Arc, Mutex, MutexGuard, Once, OnceLock,
     },
     time::{Duration, Instant, SystemTime, UNIX_EPOCH},
@@ -66,6 +66,7 @@ const CLIPBOARD_MAX_BYTES: usize = 4 * 1024 * 1024;
 const MOUSE_SCROLL_MAX_NOTCHES: i32 = 100;
 
 static START_MCP_SERVER: Once = Once::new();
+static MCP_HEADLESS_FORCE_ENABLED: AtomicBool = AtomicBool::new(false);
 static DESKTOP_SESSION_REGISTRY: OnceLock<Mutex<HashMap<String, DesktopSessionHandle>>> =
     OnceLock::new();
 static FRAME_CACHE: OnceLock<Mutex<HashMap<(SessionID, usize), CachedFrame>>> = OnceLock::new();
@@ -105,6 +106,13 @@ pub fn start_server_once() {
                 }
             });
     });
+}
+
+pub fn run_headless_server_blocking() {
+    MCP_HEADLESS_FORCE_ENABLED.store(true, Ordering::Relaxed);
+    if let Err(error) = serve_http() {
+        log::error!("RustDesk MCP headless HTTP server stopped: {error}");
+    }
 }
 
 fn serve_http() -> io::Result<()> {
@@ -360,23 +368,27 @@ fn tools_list() -> Value {
         "tools": [
             tool_def(
                 "open_desktop_session",
-                "Open a RustDesk desktop session through the normal user connection path.",
+                "Open a RustDesk desktop session. Runs silently in the background without opening a GUI window by default (headless=true); pass headless=false to open a visible RustDesk window.",
                 json!({
                     "type": "object",
-                    "properties": { "id": { "type": "string" } },
+                    "properties": {
+                        "id": { "type": "string" },
+                        "headless": { "type": "boolean" }
+                    },
                     "required": ["id"],
                     "additionalProperties": false
                 })
             ),
             tool_def(
                 "open_terminal_session",
-                "Open a RustDesk terminal session and create terminal id 1.",
+                "Open a RustDesk terminal session and create terminal id 1. Runs silently in the background without opening a GUI window by default (headless=true).",
                 json!({
                     "type": "object",
                     "properties": {
                         "id": { "type": "string" },
                         "rows": { "type": "integer", "minimum": 1 },
-                        "cols": { "type": "integer", "minimum": 1 }
+                        "cols": { "type": "integer", "minimum": 1 },
+                        "headless": { "type": "boolean" }
                     },
                     "required": ["id"],
                     "additionalProperties": false
@@ -535,10 +547,13 @@ fn tools_list() -> Value {
             ),
             tool_def(
                 "open_file_transfer_session",
-                "Open a RustDesk file transfer session for a remote peer.",
+                "Open a RustDesk file transfer session for a remote peer. Runs silently in the background without opening a GUI window by default (headless=true).",
                 json!({
                     "type": "object",
-                    "properties": { "id": { "type": "string" } },
+                    "properties": {
+                        "id": { "type": "string" },
+                        "headless": { "type": "boolean" }
+                    },
                     "required": ["id"],
                     "additionalProperties": false
                 })
@@ -634,10 +649,13 @@ fn tools_list() -> Value {
             ),
             tool_def(
                 "open_port_forward_session",
-                "Open or reuse a RustDesk TCP tunnel (port forwarding) session for a remote peer.",
+                "Open or reuse a RustDesk TCP tunnel (port forwarding) session for a remote peer. Runs silently in the background without opening a GUI window by default (headless=true).",
                 json!({
                     "type": "object",
-                    "properties": { "id": { "type": "string" } },
+                    "properties": {
+                        "id": { "type": "string" },
+                        "headless": { "type": "boolean" }
+                    },
                     "required": ["id"],
                     "additionalProperties": false
                 })
@@ -949,11 +967,15 @@ fn handle_tool_call(params: Option<&Value>) -> Result<Value, ProtocolError> {
         .unwrap_or(&empty);
 
     Ok(match name {
-        "open_desktop_session" => tool_payload_result(open_desktop_session(required_str(args, "id")?)),
+        "open_desktop_session" => tool_payload_result(open_desktop_session(
+            required_str(args, "id")?,
+            optional_bool(args, "headless")?.unwrap_or(true),
+        )),
         "open_terminal_session" => tool_payload_result(open_terminal_session(
             required_str(args, "id")?,
             optional_u32(args, "rows")?.unwrap_or(30),
             optional_u32(args, "cols")?.unwrap_or(120),
+            optional_bool(args, "headless")?.unwrap_or(true),
         )),
         "terminal_input" => tool_payload_result(terminal_input(
             required_str(args, "session")?,
@@ -1007,9 +1029,10 @@ fn handle_tool_call(params: Option<&Value>) -> Result<Value, ProtocolError> {
                 &keys,
             ))
         }
-        "open_file_transfer_session" => {
-            tool_payload_result(open_file_transfer_session(required_str(args, "id")?))
-        }
+        "open_file_transfer_session" => tool_payload_result(open_file_transfer_session(
+            required_str(args, "id")?,
+            optional_bool(args, "headless")?.unwrap_or(true),
+        )),
         "list_remote_dir" => tool_payload_result(list_remote_dir(
             required_str(args, "session")?,
             optional_str(args, "path")?.unwrap_or(""),
@@ -1049,9 +1072,10 @@ fn handle_tool_call(params: Option<&Value>) -> Result<Value, ProtocolError> {
             required_str(args, "session")?,
             required_i32(args, "jobId")?,
         )),
-        "open_port_forward_session" => {
-            tool_payload_result(open_port_forward_session(required_str(args, "id")?))
-        }
+        "open_port_forward_session" => tool_payload_result(open_port_forward_session(
+            required_str(args, "id")?,
+            optional_bool(args, "headless")?.unwrap_or(true),
+        )),
         "list_port_forwards" => {
             tool_payload_result(list_port_forwards(required_str(args, "session")?))
         }
@@ -1218,7 +1242,33 @@ fn jsonrpc_error(id: Value, code: i32, message: impl Into<String>) -> Value {
     })
 }
 
-fn open_desktop_session(peer_id: &str) -> Result<Value, String> {
+fn start_headless_session(peer_id: &str, conn_type: ConnType) -> Result<SessionID, String> {
+    let session_id = SessionID::new_v4();
+    flutter::session_add(
+        &session_id,
+        peer_id,
+        conn_type == ConnType::FILE_TRANSFER,
+        false,
+        conn_type == ConnType::PORT_FORWARD,
+        false,
+        conn_type == ConnType::TERMINAL,
+        "",
+        false,
+        String::new(),
+        false,
+        None,
+    )
+    .map_err(|error| format!("failed to add headless session for '{peer_id}': {error}"))?;
+    if let Err(error) = flutter::session_start_headless(&session_id, peer_id) {
+        flutter_ffi::session_close(session_id);
+        return Err(format!(
+            "failed to start headless session for '{peer_id}': {error}"
+        ));
+    }
+    Ok(session_id)
+}
+
+fn open_desktop_session(peer_id: &str, headless: bool) -> Result<Value, String> {
     ensure_mcp_enabled()?;
     clear_local_input_lock_for_peer(peer_id);
 
@@ -1231,6 +1281,7 @@ fn open_desktop_session(peer_id: &str) -> Result<Value, String> {
             "session": session_handle,
             "actualSession": snapshot.session_id.to_string(),
             "peerId": peer_id,
+            "headless": snapshot.headless,
             "connected": connected,
             "needsPassword": needs_password,
             "display": snapshot.display,
@@ -1238,14 +1289,21 @@ fn open_desktop_session(peer_id: &str) -> Result<Value, String> {
         }));
     }
 
-    let before = desktop_session_ids(peer_id);
-    crate::run_me(vec!["--connect", peer_id]).map_err(|error| {
-        format!("failed to launch the RustDesk desktop connection for '{peer_id}': {error}")
-    })?;
+    let snapshot = if headless {
+        let session_id = start_headless_session(peer_id, ConnType::DEFAULT_CONN)?;
+        let _ = wait_for_session_ready(session_id, Duration::from_secs(3));
+        session_snapshot(session_id)
+            .ok_or_else(|| format!("RustDesk did not open a headless desktop session for '{peer_id}'"))?
+    } else {
+        let before = desktop_session_ids(peer_id);
+        crate::run_me(vec!["--connect", peer_id]).map_err(|error| {
+            format!("failed to launch the RustDesk desktop connection for '{peer_id}': {error}")
+        })?;
 
-    let snapshot = wait_for_desktop_session(peer_id, &before, SESSION_OPEN_TIMEOUT)
-        .or_else(|| latest_desktop_session(peer_id))
-        .ok_or_else(|| format!("RustDesk did not open a desktop session for '{peer_id}'"))?;
+        wait_for_desktop_session(peer_id, &before, SESSION_OPEN_TIMEOUT)
+            .or_else(|| latest_desktop_session(peer_id))
+            .ok_or_else(|| format!("RustDesk did not open a desktop session for '{peer_id}'"))?
+    };
     let session_handle = new_desktop_session_handle(peer_id, Some(snapshot.session_id));
 
     let connected = snapshot.width > 0 && snapshot.height > 0;
@@ -1262,6 +1320,7 @@ fn open_desktop_session(peer_id: &str) -> Result<Value, String> {
         "session": session_handle,
         "actualSession": snapshot.session_id.to_string(),
         "peerId": peer_id,
+        "headless": snapshot.headless,
         "connected": connected,
         "needsPassword": needs_password,
         "display": snapshot.display,
@@ -1313,17 +1372,28 @@ fn input_password(session_handle: &str, password: &str) -> Result<Value, String>
     }))
 }
 
-fn open_terminal_session(peer_id: &str, rows: u32, cols: u32) -> Result<Value, String> {
+fn open_terminal_session(
+    peer_id: &str,
+    rows: u32,
+    cols: u32,
+    headless: bool,
+) -> Result<Value, String> {
     ensure_mcp_enabled()?;
     clear_local_input_lock_for_peer(peer_id);
-    let before = terminal_session_ids(peer_id);
-    crate::run_me(vec!["--terminal", peer_id]).map_err(|error| {
-        format!("failed to launch the RustDesk terminal connection for '{peer_id}': {error}")
-    })?;
+    let snapshot = if headless {
+        let session_id = start_headless_session(peer_id, ConnType::TERMINAL)?;
+        session_snapshot(session_id)
+            .ok_or_else(|| format!("RustDesk did not open a headless terminal session for '{peer_id}'"))?
+    } else {
+        let before = terminal_session_ids(peer_id);
+        crate::run_me(vec!["--terminal", peer_id]).map_err(|error| {
+            format!("failed to launch the RustDesk terminal connection for '{peer_id}': {error}")
+        })?;
 
-    let snapshot = wait_for_terminal_session(peer_id, &before, SESSION_OPEN_TIMEOUT)
-        .or_else(|| latest_terminal_session(peer_id))
-        .ok_or_else(|| format!("RustDesk did not open a terminal session for '{peer_id}'"))?;
+        wait_for_terminal_session(peer_id, &before, SESSION_OPEN_TIMEOUT)
+            .or_else(|| latest_terminal_session(peer_id))
+            .ok_or_else(|| format!("RustDesk did not open a terminal session for '{peer_id}'"))?
+    };
 
     let terminal_id = 1;
     let rows = rows.max(10);
@@ -1354,6 +1424,7 @@ fn open_terminal_session(peer_id: &str, rows: u32, cols: u32) -> Result<Value, S
         "session": session_handle,
         "actualSession": snapshot.session_id.to_string(),
         "peerId": peer_id,
+        "headless": snapshot.headless,
         "terminalId": terminal_id,
         "connected": terminal_opened,
         "terminalOpened": terminal_opened,
@@ -1692,6 +1763,9 @@ fn keyboard_hotkey(session_handle: &str, keys: &[String]) -> Result<Value, Strin
 }
 
 fn mcp_enabled() -> bool {
+    if MCP_HEADLESS_FORCE_ENABLED.load(Ordering::Relaxed) {
+        return true;
+    }
     let value = LocalConfig::get_option(MCP_ENABLE_OPTION);
     if value.is_empty() {
         LocalConfig::get_option(MCP_ENABLE_OPTION_LEGACY) == "Y"
@@ -3180,7 +3254,7 @@ fn resolve_actual_file_transfer_session_id(session_handle: &str) -> Result<Sessi
     ))
 }
 
-fn open_file_transfer_session(peer_id: &str) -> Result<Value, String> {
+fn open_file_transfer_session(peer_id: &str, headless: bool) -> Result<Value, String> {
     ensure_mcp_enabled()?;
     clear_local_input_lock_for_peer(peer_id);
 
@@ -3201,6 +3275,7 @@ fn open_file_transfer_session(peer_id: &str) -> Result<Value, String> {
             "session": session_handle,
             "actualSession": snapshot.session_id.to_string(),
             "peerId": peer_id,
+            "headless": snapshot.headless,
             "connected": connected,
             "needsPassword": needs_password,
             "remotePlatform": snapshot.peer_platform,
@@ -3208,16 +3283,26 @@ fn open_file_transfer_session(peer_id: &str) -> Result<Value, String> {
         }));
     }
 
-    let before = file_transfer_session_ids(peer_id);
-    crate::run_me(vec!["--file-transfer", peer_id]).map_err(|error| {
-        format!("failed to launch the RustDesk file transfer connection for '{peer_id}': {error}")
-    })?;
-
-    let snapshot = wait_for_file_transfer_session(peer_id, &before, SESSION_OPEN_TIMEOUT)
-        .or_else(|| latest_file_transfer_session(peer_id))
-        .ok_or_else(|| {
-            format!("RustDesk did not open a file transfer session for '{peer_id}'")
+    let snapshot = if headless {
+        let session_id = start_headless_session(peer_id, ConnType::FILE_TRANSFER)?;
+        let _ = wait_for_session_ready(session_id, Duration::from_secs(3));
+        session_snapshot(session_id).ok_or_else(|| {
+            format!("RustDesk did not open a headless file transfer session for '{peer_id}'")
+        })?
+    } else {
+        let before = file_transfer_session_ids(peer_id);
+        crate::run_me(vec!["--file-transfer", peer_id]).map_err(|error| {
+            format!(
+                "failed to launch the RustDesk file transfer connection for '{peer_id}': {error}"
+            )
         })?;
+
+        wait_for_file_transfer_session(peer_id, &before, SESSION_OPEN_TIMEOUT)
+            .or_else(|| latest_file_transfer_session(peer_id))
+            .ok_or_else(|| {
+                format!("RustDesk did not open a file transfer session for '{peer_id}'")
+            })?
+    };
     let session_handle =
         new_session_handle(peer_id, ConnType::FILE_TRANSFER, Some(snapshot.session_id));
 
@@ -3236,6 +3321,7 @@ fn open_file_transfer_session(peer_id: &str) -> Result<Value, String> {
         "session": session_handle,
         "actualSession": snapshot.session_id.to_string(),
         "peerId": peer_id,
+        "headless": snapshot.headless,
         "connected": connected,
         "needsPassword": needs_password,
         "remotePlatform": snapshot.peer_platform,
@@ -4660,7 +4746,7 @@ fn peer_id_for_port_forward_session(session_id: SessionID) -> Option<String> {
         .map(|session| session.lc.read().unwrap().get_id().to_string())
 }
 
-fn open_port_forward_session(peer_id: &str) -> Result<Value, String> {
+fn open_port_forward_session(peer_id: &str, headless: bool) -> Result<Value, String> {
     ensure_mcp_enabled()?;
     clear_local_input_lock_for_peer(peer_id);
 
@@ -4676,21 +4762,31 @@ fn open_port_forward_session(peer_id: &str) -> Result<Value, String> {
             "session": session_handle,
             "actualSession": snapshot.session_id.to_string(),
             "peerId": peer_id,
+            "headless": snapshot.headless,
             "needsPassword": needs_password,
             "portForwards": port_forwards_json(&forwards)
         }));
     }
 
-    let before = port_forward_session_ids(peer_id);
-    crate::run_me(vec!["--port-forward", peer_id]).map_err(|error| {
-        format!("failed to launch the RustDesk port forward connection for '{peer_id}': {error}")
-    })?;
-
-    let snapshot = wait_for_port_forward_session(peer_id, &before, SESSION_OPEN_TIMEOUT)
-        .or_else(|| latest_port_forward_session(peer_id))
-        .ok_or_else(|| {
-            format!("RustDesk did not open a port forward session for '{peer_id}'")
+    let snapshot = if headless {
+        let session_id = start_headless_session(peer_id, ConnType::PORT_FORWARD)?;
+        session_snapshot(session_id).ok_or_else(|| {
+            format!("RustDesk did not open a headless port forward session for '{peer_id}'")
+        })?
+    } else {
+        let before = port_forward_session_ids(peer_id);
+        crate::run_me(vec!["--port-forward", peer_id]).map_err(|error| {
+            format!(
+                "failed to launch the RustDesk port forward connection for '{peer_id}': {error}"
+            )
         })?;
+
+        wait_for_port_forward_session(peer_id, &before, SESSION_OPEN_TIMEOUT)
+            .or_else(|| latest_port_forward_session(peer_id))
+            .ok_or_else(|| {
+                format!("RustDesk did not open a port forward session for '{peer_id}'")
+            })?
+    };
     let session_handle =
         new_session_handle(peer_id, ConnType::PORT_FORWARD, Some(snapshot.session_id));
     let needs_password = flutter_ffi::session_get_remember(snapshot.session_id)
@@ -4703,6 +4799,7 @@ fn open_port_forward_session(peer_id: &str) -> Result<Value, String> {
         "session": session_handle,
         "actualSession": snapshot.session_id.to_string(),
         "peerId": peer_id,
+        "headless": snapshot.headless,
         "needsPassword": needs_password,
         "portForwards": port_forwards_json(&forwards)
     }))
@@ -5087,6 +5184,7 @@ fn list_sessions() -> Result<Value, String> {
                 "peerId": snapshot.peer_id,
                 "connType": conn_type_name(snapshot.conn_type),
                 "peerPlatform": snapshot.peer_platform,
+                "headless": snapshot.headless,
                 "connected": connected,
                 "display": snapshot.display,
                 "displays": displays_json(&snapshot.displays)

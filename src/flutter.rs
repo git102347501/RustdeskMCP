@@ -200,6 +200,7 @@ pub unsafe extern "C" fn get_rustdesk_app_name(buffer: *mut u16, length: i32) ->
 #[derive(Default)]
 struct SessionHandler {
     event_stream: Option<StreamSink<EventToUI>>,
+    headless: bool,
     // displays of current session.
     // We need this variable to check if the display is in use before pushing rgba to flutter.
     displays: Vec<usize>,
@@ -263,6 +264,7 @@ pub struct AgentBridgeSessionSnapshot {
     pub conn_type: ConnType,
     pub peer_platform: String,
     pub peer_ready: bool,
+    pub headless: bool,
     pub display: usize,
     pub width: u32,
     pub height: u32,
@@ -1575,6 +1577,57 @@ pub fn session_start_(
     }
 }
 
+#[cfg(not(any(target_os = "android", target_os = "ios")))]
+pub fn session_start_headless(session_id: &SessionID, id: &str) -> ResultType<()> {
+    let mut is_connected = false;
+    let mut is_found = false;
+    for s in sessions::get_sessions() {
+        if let Some(h) = s
+            .session_handlers
+            .write()
+            .unwrap_or_else(|e| e.into_inner())
+            .get_mut(session_id)
+        {
+            is_connected = h.event_stream.is_some() || h.headless;
+            h.headless = true;
+            is_found = true;
+            break;
+        }
+    }
+    if !is_found {
+        bail!(
+            "No session with peer id {}, session id: {}",
+            id,
+            session_id.to_string()
+        );
+    }
+
+    if let Some(session) = sessions::get_session_by_session_id(session_id) {
+        session.use_texture_render.store(false, Ordering::Relaxed);
+        let is_first_ui_session = session
+            .session_handlers
+            .read()
+            .unwrap_or_else(|e| e.into_inner())
+            .len()
+            == 1;
+        if !is_connected && is_first_ui_session {
+            log::info!("Headless MCP session {} start (no UI window)", id);
+            let session = (*session).clone();
+            std::thread::spawn(move || {
+                let round = session
+                    .connection_round_state
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .new_round();
+                io_loop(session, round);
+            });
+        }
+        Ok(())
+    } else {
+        bail!("No session with peer id {}", id)
+    }
+}
+
 #[inline]
 fn try_send_close_event(event_stream: &Option<StreamSink<EventToUI>>) {
     if let Some(stream) = &event_stream {
@@ -1890,7 +1943,7 @@ pub fn agent_bridge_list_sessions() -> Vec<AgentBridgeSessionSnapshot> {
         let peer_info = session.ui_handler.peer_info.read().unwrap().clone();
         let handlers = session.ui_handler.session_handlers.read().unwrap();
         for (session_id, handler) in handlers.iter() {
-            if handler.event_stream.is_none() {
+            if handler.event_stream.is_none() && !handler.headless {
                 continue;
             }
             let display = agent_bridge_display_for_handler(handler, &peer_info);
@@ -1904,6 +1957,7 @@ pub fn agent_bridge_list_sessions() -> Vec<AgentBridgeSessionSnapshot> {
                 conn_type,
                 peer_platform: peer_info.platform.clone(),
                 peer_ready,
+                headless: handler.headless,
                 display,
                 width,
                 height,
