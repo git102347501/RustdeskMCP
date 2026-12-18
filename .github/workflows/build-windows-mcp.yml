@@ -124,9 +124,10 @@ jobs:
         run: |
           $VCPKG_ROOT/vcpkg install --triplet x64-windows-static --x-install-root="$VCPKG_ROOT/installed"
 
-      - name: Run agent_bridge and resilience unit tests
+      - name: Run agent_bridge, ssh_tunnel and resilience unit tests
         run: |
           cargo test --features flutter agent_bridge:: -- --nocapture
+          cargo test --features flutter ssh_tunnel:: -- --nocapture
           cargo test --features flutter resilience:: -- --nocapture
 
       - name: Build FengChaoRemote Windows release

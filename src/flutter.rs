@@ -1126,6 +1126,17 @@ impl InvokeUiSession for FlutterHandler {
     fn on_connected(&self, _conn_type: ConnType) {}
 
     fn msgbox(&self, msgtype: &str, title: &str, text: &str, link: &str, retry: bool) {
+        #[cfg(not(any(target_os = "android", target_os = "ios")))]
+        {
+            let session_ids = self
+                .session_handlers
+                .read()
+                .unwrap_or_else(|e| e.into_inner())
+                .keys()
+                .copied()
+                .collect::<Vec<_>>();
+            crate::agent_bridge::record_session_msgbox(&session_ids, msgtype, title, text);
+        }
         let has_retry = if retry { "true" } else { "" };
         self.push_event(
             "msgbox",

@@ -89,6 +89,10 @@ static FILE_TRANSFER_JOBS: OnceLock<Mutex<HashMap<(SessionID, i32), FileTransfer
 static PORT_FORWARD_EVENT_SEQ: AtomicU64 = AtomicU64::new(1);
 static PORT_FORWARD_STATES: OnceLock<Mutex<HashMap<(String, i32), PortForwardRuntimeEntry>>> =
     OnceLock::new();
+static PORT_FORWARD_CONN_ERRORS: OnceLock<Mutex<HashMap<(String, i32), String>>> =
+    OnceLock::new();
+static SESSION_LAST_ERROR: OnceLock<Mutex<HashMap<SessionID, SessionErrorEvent>>> =
+    OnceLock::new();
 static REMOTE_CLIPBOARD_CACHE: OnceLock<Mutex<HashMap<String, CachedClipboard>>> = OnceLock::new();
 static TERMINAL_EXEC_NONCE: AtomicU64 = AtomicU64::new(1);
 
@@ -942,6 +946,86 @@ fn tools_list() -> Value {
                     "required": ["session", "code"],
                     "additionalProperties": false
                 })
+            ),
+            tool_def(
+                "list_ssh_targets",
+                "Read-only list of locally registered cross-tunnel SSH/SFTP targets from ssh_targets.toml (peerId, alias, remoteHost, remotePort, username, authType). Never exposes passwords or private keys.",
+                json!({
+                    "type": "object",
+                    "properties": {},
+                    "additionalProperties": false
+                })
+            ),
+            tool_def(
+                "peer_sftp_list",
+                "List directory entries on an intranet Linux host reached directly over a RustDesk TCP tunnel (zero GUI, zero jump-host disk writes). Identifies file, dir, symlink, fifo, socket, and device types at protocol level.",
+                json!({
+                    "type": "object",
+                    "properties": {
+                        "target": { "type": "string" },
+                        "peerId": { "type": "string" },
+                        "remoteHost": { "type": "string" },
+                        "remotePort": { "type": "integer", "minimum": 1, "maximum": 65535 },
+                        "remotePath": { "type": "string" },
+                        "includeHidden": { "type": "boolean" }
+                    },
+                    "required": ["remotePath"],
+                    "additionalProperties": false
+                })
+            ),
+            tool_def(
+                "peer_sftp_download",
+                "Stream a file directly from an intranet Linux host to the local machine over a RustDesk TCP tunnel (zero jump-host disk writes). Rejects fifo/socket/device special files immediately and verifies byte count and dual-end SHA-256.",
+                json!({
+                    "type": "object",
+                    "properties": {
+                        "target": { "type": "string" },
+                        "peerId": { "type": "string" },
+                        "remoteHost": { "type": "string" },
+                        "remotePort": { "type": "integer", "minimum": 1, "maximum": 65535 },
+                        "remotePath": { "type": "string" },
+                        "localPath": { "type": "string" }
+                    },
+                    "required": ["remotePath", "localPath"],
+                    "additionalProperties": false
+                })
+            ),
+            tool_def(
+                "peer_sftp_upload",
+                "Atomically transfer a local file directly to an intranet Linux host over a RustDesk TCP tunnel via same-directory .part temp file, dual-end SHA-256 verification, and atomic rename. Refuses to overwrite hospital production config files (appsettings*.json, NLog.config, web.config, *.conf, .env, etc.) unless allowConfigOverwrite=true.",
+                json!({
+                    "type": "object",
+                    "properties": {
+                        "target": { "type": "string" },
+                        "peerId": { "type": "string" },
+                        "remoteHost": { "type": "string" },
+                        "remotePort": { "type": "integer", "minimum": 1, "maximum": 65535 },
+                        "localPath": { "type": "string" },
+                        "remotePath": { "type": "string" },
+                        "allowConfigOverwrite": { "type": "boolean" }
+                    },
+                    "required": ["localPath", "remotePath"],
+                    "additionalProperties": false
+                })
+            ),
+            tool_def(
+                "peer_ssh_exec",
+                "Execute a non-interactive command on an intranet Linux host over a RustDesk TCP tunnel. Defaults to mode='readonly' which blocks destructive/service-restart/mutating commands and restricts output redirections to /root/ops-stage-* or /tmp/ops-stage-*. Pass mode='ops' only after explicit user approval.",
+                json!({
+                    "type": "object",
+                    "properties": {
+                        "target": { "type": "string" },
+                        "peerId": { "type": "string" },
+                        "remoteHost": { "type": "string" },
+                        "remotePort": { "type": "integer", "minimum": 1, "maximum": 65535 },
+                        "command": { "type": "string" },
+                        "mode": { "type": "string", "enum": ["readonly", "ops"] },
+                        "timeoutSeconds": { "type": "integer", "minimum": 1, "maximum": 600 },
+                        "maxOutputBytes": { "type": "integer", "minimum": 1024, "maximum": 2097152 }
+                    },
+                    "required": ["command"],
+                    "additionalProperties": false
+                })
             )
         ]
     })
@@ -1176,6 +1260,88 @@ fn handle_tool_call(params: Option<&Value>) -> Result<Value, ProtocolError> {
             required_str(args, "code")?,
             optional_bool(args, "trustThisDevice")?.unwrap_or(false),
         )),
+        "list_ssh_targets" => tool_payload_result(
+            ensure_mcp_enabled().and_then(|()| crate::ssh_tunnel::mcp_list_ssh_targets()),
+        ),
+        "peer_sftp_list" => {
+            let target = optional_str(args, "target")?;
+            let peer_id = optional_str(args, "peerId")?;
+            let remote_host = optional_str(args, "remoteHost")?;
+            let remote_port = optional_port_u16(args, "remotePort")?;
+            let remote_path = required_str(args, "remotePath")?;
+            let include_hidden = optional_bool(args, "includeHidden")?.unwrap_or(true);
+            tool_payload_result(ensure_mcp_enabled().and_then(|()| {
+                crate::ssh_tunnel::mcp_peer_sftp_list(
+                    target,
+                    peer_id,
+                    remote_host,
+                    remote_port,
+                    remote_path,
+                    include_hidden,
+                )
+            }))
+        }
+        "peer_sftp_download" => {
+            let target = optional_str(args, "target")?;
+            let peer_id = optional_str(args, "peerId")?;
+            let remote_host = optional_str(args, "remoteHost")?;
+            let remote_port = optional_port_u16(args, "remotePort")?;
+            let remote_path = required_str(args, "remotePath")?;
+            let local_path = required_str(args, "localPath")?;
+            tool_payload_result(ensure_mcp_enabled().and_then(|()| {
+                crate::ssh_tunnel::mcp_peer_sftp_download(
+                    target,
+                    peer_id,
+                    remote_host,
+                    remote_port,
+                    remote_path,
+                    local_path,
+                )
+            }))
+        }
+        "peer_sftp_upload" => {
+            let target = optional_str(args, "target")?;
+            let peer_id = optional_str(args, "peerId")?;
+            let remote_host = optional_str(args, "remoteHost")?;
+            let remote_port = optional_port_u16(args, "remotePort")?;
+            let local_path = required_str(args, "localPath")?;
+            let remote_path = required_str(args, "remotePath")?;
+            let allow_config_overwrite =
+                optional_bool(args, "allowConfigOverwrite")?.unwrap_or(false);
+            tool_payload_result(ensure_mcp_enabled().and_then(|()| {
+                crate::ssh_tunnel::mcp_peer_sftp_upload(
+                    target,
+                    peer_id,
+                    remote_host,
+                    remote_port,
+                    local_path,
+                    remote_path,
+                    allow_config_overwrite,
+                )
+            }))
+        }
+        "peer_ssh_exec" => {
+            let target = optional_str(args, "target")?;
+            let peer_id = optional_str(args, "peerId")?;
+            let remote_host = optional_str(args, "remoteHost")?;
+            let remote_port = optional_port_u16(args, "remotePort")?;
+            let command = required_str(args, "command")?;
+            let mode = optional_str(args, "mode")?.unwrap_or("readonly");
+            let timeout_seconds = optional_u32(args, "timeoutSeconds")?;
+            let max_output_bytes = optional_u32(args, "maxOutputBytes")?.map(|v| v as usize);
+            tool_payload_result(ensure_mcp_enabled().and_then(|()| {
+                crate::ssh_tunnel::mcp_peer_ssh_exec(
+                    target,
+                    peer_id,
+                    remote_host,
+                    remote_port,
+                    command,
+                    mode,
+                    timeout_seconds,
+                    max_output_bytes,
+                )
+            }))
+        }
         _ => {
             return Err(ProtocolError::new(
                 -32601,
@@ -1380,58 +1546,142 @@ fn open_terminal_session(
 ) -> Result<Value, String> {
     ensure_mcp_enabled()?;
     clear_local_input_lock_for_peer(peer_id);
-    let snapshot = if headless {
-        let session_id = start_headless_session(peer_id, ConnType::TERMINAL)?;
-        session_snapshot(session_id)
-            .ok_or_else(|| format!("RustDesk did not open a headless terminal session for '{peer_id}'"))?
-    } else {
-        let before = terminal_session_ids(peer_id);
-        crate::run_me(vec!["--terminal", peer_id]).map_err(|error| {
-            format!("failed to launch the RustDesk terminal connection for '{peer_id}': {error}")
-        })?;
-
-        wait_for_terminal_session(peer_id, &before, SESSION_OPEN_TIMEOUT)
-            .or_else(|| latest_terminal_session(peer_id))
-            .ok_or_else(|| format!("RustDesk did not open a terminal session for '{peer_id}'"))?
-    };
 
     let terminal_id = 1;
     let rows = rows.max(10);
     let cols = cols.max(20);
-    let session_handle = new_session_handle(peer_id, ConnType::TERMINAL, Some(snapshot.session_id));
-    let needs_password = flutter_ffi::session_get_remember(snapshot.session_id)
-        .map(|remember| !remember)
-        .unwrap_or(true);
-    clear_terminal_output(snapshot.session_id, terminal_id);
-    // `OpenTerminal` is dropped by the peer until the connection is authenticated, so only
-    // send it once the session is ready; otherwise defer it until input_password/input_2fa.
-    let ready_timeout = if needs_password {
-        Duration::from_secs(3)
-    } else {
-        SESSION_READY_TIMEOUT
-    };
-    let terminal_opened = if wait_for_session_ready(snapshot.session_id, ready_timeout) {
-        flutter_ffi::session_open_terminal(snapshot.session_id, terminal_id, rows, cols);
-        true
-    } else {
-        let pending = PENDING_TERMINAL_OPENS.get_or_init(|| Mutex::new(HashMap::new()));
-        lock_or_recover(pending).insert(snapshot.session_id, (terminal_id, rows, cols));
-        false
-    };
 
-    Ok(json!({
-        "success": true,
-        "session": session_handle,
-        "actualSession": snapshot.session_id.to_string(),
-        "peerId": peer_id,
-        "headless": snapshot.headless,
-        "terminalId": terminal_id,
-        "connected": terminal_opened,
-        "terminalOpened": terminal_opened,
-        "needsPassword": needs_password && !terminal_opened,
-        "rows": rows,
-        "cols": cols
-    }))
+    // Reuse an already-connected terminal session for this peer if available.
+    if let Some(snapshot) = latest_terminal_session(peer_id) {
+        if snapshot.peer_ready {
+            let session_handle =
+                new_session_handle(peer_id, ConnType::TERMINAL, Some(snapshot.session_id));
+            return Ok(json!({
+                "success": true,
+                "session": session_handle,
+                "actualSession": snapshot.session_id.to_string(),
+                "peerId": peer_id,
+                "headless": snapshot.headless,
+                "terminalId": terminal_id,
+                "connected": true,
+                "terminalOpened": true,
+                "needsPassword": false,
+                "reused": true,
+                "rows": rows,
+                "cols": cols
+            }));
+        }
+    }
+
+    let max_attempts = if headless { 2 } else { 1 };
+    let mut last_error: Option<String> = None;
+
+    for attempt in 0..max_attempts {
+        let snapshot = if headless {
+            let session_id = start_headless_session(peer_id, ConnType::TERMINAL)?;
+            session_snapshot(session_id).ok_or_else(|| {
+                format!("RustDesk did not open a headless terminal session for '{peer_id}'")
+            })?
+        } else {
+            let before = terminal_session_ids(peer_id);
+            crate::run_me(vec!["--terminal", peer_id]).map_err(|error| {
+                format!("failed to launch the RustDesk terminal connection for '{peer_id}': {error}")
+            })?;
+
+            wait_for_terminal_session(peer_id, &before, SESSION_OPEN_TIMEOUT)
+                .or_else(|| latest_terminal_session(peer_id))
+                .ok_or_else(|| format!("RustDesk did not open a terminal session for '{peer_id}'"))?
+        };
+
+        let needs_password = flutter_ffi::session_get_remember(snapshot.session_id)
+            .map(|remember| !remember)
+            .unwrap_or(true);
+        clear_terminal_output(snapshot.session_id, terminal_id);
+
+        // `OpenTerminal` is dropped by the peer until the connection is authenticated, so only
+        // send it once the session is ready; otherwise defer it until input_password/input_2fa.
+        let ready_timeout = if needs_password {
+            Duration::from_secs(3)
+        } else {
+            SESSION_READY_TIMEOUT
+        };
+
+        match wait_for_session_ready_outcome(snapshot.session_id, ready_timeout) {
+            SessionWaitOutcome::Ready => {
+                let session_handle =
+                    new_session_handle(peer_id, ConnType::TERMINAL, Some(snapshot.session_id));
+                flutter_ffi::session_open_terminal(snapshot.session_id, terminal_id, rows, cols);
+                return Ok(json!({
+                    "success": true,
+                    "session": session_handle,
+                    "actualSession": snapshot.session_id.to_string(),
+                    "peerId": peer_id,
+                    "headless": snapshot.headless,
+                    "terminalId": terminal_id,
+                    "connected": true,
+                    "terminalOpened": true,
+                    "needsPassword": false,
+                    "attempts": attempt + 1,
+                    "rows": rows,
+                    "cols": cols
+                }));
+            }
+            SessionWaitOutcome::Unsupported(reason) => {
+                if headless {
+                    flutter_ffi::session_close(snapshot.session_id);
+                }
+                return Err(format!(
+                    "Remote terminal is not supported by peer '{peer_id}': {reason}. Upgrade the remote RustDesk client to >= 1.4.1 (and enable terminal access), or use peer_ssh_exec / open_port_forward_session instead."
+                ));
+            }
+            SessionWaitOutcome::Error(reason) => {
+                if headless {
+                    flutter_ffi::session_close(snapshot.session_id);
+                }
+                last_error = Some(reason);
+                if attempt + 1 < max_attempts {
+                    std::thread::sleep(Duration::from_millis(500));
+                    continue;
+                }
+                return Err(format!(
+                    "Failed to open terminal session for peer '{peer_id}' after {} attempt(s): {}",
+                    attempt + 1,
+                    last_error.unwrap_or_else(|| "connection error".to_string())
+                ));
+            }
+            SessionWaitOutcome::TimedOut => {
+                if !needs_password && headless && attempt + 1 < max_attempts {
+                    // Cold-start transient timeout: close dead headless session and retry once.
+                    flutter_ffi::session_close(snapshot.session_id);
+                    std::thread::sleep(Duration::from_millis(500));
+                    continue;
+                }
+                let session_handle =
+                    new_session_handle(peer_id, ConnType::TERMINAL, Some(snapshot.session_id));
+                let pending = PENDING_TERMINAL_OPENS.get_or_init(|| Mutex::new(HashMap::new()));
+                lock_or_recover(pending).insert(snapshot.session_id, (terminal_id, rows, cols));
+                return Ok(json!({
+                    "success": true,
+                    "session": session_handle,
+                    "actualSession": snapshot.session_id.to_string(),
+                    "peerId": peer_id,
+                    "headless": snapshot.headless,
+                    "terminalId": terminal_id,
+                    "connected": false,
+                    "terminalOpened": false,
+                    "needsPassword": needs_password,
+                    "attempts": attempt + 1,
+                    "rows": rows,
+                    "cols": cols
+                }));
+            }
+        }
+    }
+
+    Err(format!(
+        "Failed to open terminal session for peer '{peer_id}': {}",
+        last_error.unwrap_or_else(|| "timed out waiting for peer handshake".to_string())
+    ))
 }
 
 /// Opens a terminal that was requested before the session finished authenticating.
@@ -2018,9 +2268,81 @@ fn wait_for_terminal_session(
     None
 }
 
-fn wait_for_session_ready(session_id: SessionID, timeout: Duration) -> bool {
+#[derive(Debug, Clone)]
+struct SessionErrorEvent {
+    msgtype: String,
+    title: String,
+    text: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum SessionWaitOutcome {
+    Ready,
+    Unsupported(String),
+    Error(String),
+    TimedOut,
+}
+
+fn classify_session_error(event: &SessionErrorEvent) -> Option<SessionWaitOutcome> {
+    let msgtype = event.msgtype.to_ascii_lowercase();
+    let title = event.title.to_ascii_lowercase();
+    let text = event.text.to_ascii_lowercase();
+    let combined = if event.title.is_empty() {
+        event.text.clone()
+    } else if event.text.is_empty() {
+        event.title.clone()
+    } else {
+        format!("{}: {}", event.title, event.text)
+    };
+    if title.contains("not supported")
+        || text.contains("not supported")
+        || text.contains("unsupported")
+        || text.contains("upgrade to version 1.4.1")
+    {
+        return Some(SessionWaitOutcome::Unsupported(combined));
+    }
+    if msgtype.contains("error") || msgtype == "restarting" {
+        if text.contains("wrong password") || text.contains("password") {
+            return None;
+        }
+        return Some(SessionWaitOutcome::Error(combined));
+    }
+    None
+}
+
+pub fn record_session_msgbox(session_ids: &[SessionID], msgtype: &str, title: &str, text: &str) {
+    if session_ids.is_empty() || !mcp_enabled() {
+        return;
+    }
+    let event = SessionErrorEvent {
+        msgtype: msgtype.to_string(),
+        title: title.to_string(),
+        text: text.to_string(),
+    };
+    if classify_session_error(&event).is_none() {
+        return;
+    }
+    let cache = SESSION_LAST_ERROR.get_or_init(|| Mutex::new(HashMap::new()));
+    let mut cache = lock_or_recover(cache);
+    for sid in session_ids {
+        cache.insert(*sid, event.clone());
+    }
+}
+
+fn get_session_last_error(session_id: SessionID) -> Option<SessionErrorEvent> {
+    SESSION_LAST_ERROR
+        .get()
+        .and_then(|cache| lock_or_recover(cache).get(&session_id).cloned())
+}
+
+fn wait_for_session_ready_outcome(session_id: SessionID, timeout: Duration) -> SessionWaitOutcome {
     let deadline = Instant::now() + timeout;
     while Instant::now() < deadline {
+        if let Some(err_event) = get_session_last_error(session_id) {
+            if let Some(outcome) = classify_session_error(&err_event) {
+                return outcome;
+            }
+        }
         if let Some(snapshot) = session_snapshot(session_id) {
             let ready = match snapshot.conn_type {
                 ConnType::DEFAULT_CONN => snapshot.width > 0 && snapshot.height > 0,
@@ -2030,12 +2352,21 @@ fn wait_for_session_ready(session_id: SessionID, timeout: Duration) -> bool {
                 _ => snapshot.peer_ready || (snapshot.width > 0 && snapshot.height > 0),
             };
             if ready {
-                return true;
+                return SessionWaitOutcome::Ready;
             }
         }
-        std::thread::sleep(Duration::from_millis(200));
+        std::thread::sleep(Duration::from_millis(150));
     }
-    false
+    if let Some(err_event) = get_session_last_error(session_id) {
+        if let Some(outcome) = classify_session_error(&err_event) {
+            return outcome;
+        }
+    }
+    SessionWaitOutcome::TimedOut
+}
+
+fn wait_for_session_ready(session_id: SessionID, timeout: Duration) -> bool {
+    wait_for_session_ready_outcome(session_id, timeout) == SessionWaitOutcome::Ready
 }
 
 fn wait_for_any_desktop_session(
@@ -2608,6 +2939,9 @@ pub fn purge_session_caches(session_id: SessionID) {
     if let Some(cache) = FILE_DIR_QUERY_LOCKS.get() {
         lock_or_recover(cache).remove(&session_id);
     }
+    if let Some(cache) = SESSION_LAST_ERROR.get() {
+        lock_or_recover(cache).remove(&session_id);
+    }
 }
 
 /// Drops peer-keyed MCP caches once the last session of `conn_type` for the peer is gone.
@@ -2622,6 +2956,10 @@ pub fn purge_peer_caches(peer_id: &str, conn_type: ConnType) {
             if let Some(cache) = PORT_FORWARD_STATES.get() {
                 lock_or_recover(cache).retain(|(pid, _), _| pid != peer_id);
             }
+            if let Some(cache) = PORT_FORWARD_CONN_ERRORS.get() {
+                lock_or_recover(cache).retain(|(pid, _), _| pid != peer_id);
+            }
+            crate::ssh_tunnel::purge_peer_tunnels(peer_id);
         }
         _ => {}
     }
@@ -4477,9 +4815,46 @@ mod file_transfer_tests {
             "read_remote_clipboard",
             "set_recording",
             "input_2fa",
+            "list_ssh_targets",
+            "peer_sftp_list",
+            "peer_sftp_download",
+            "peer_sftp_upload",
+            "peer_ssh_exec",
         ] {
             assert!(names.contains(&expected), "missing MCP tool {expected}");
         }
+        for tool in value["tools"].as_array().unwrap() {
+            let name = tool["name"].as_str().unwrap_or("");
+            if matches!(
+                name,
+                "list_ssh_targets"
+                    | "peer_sftp_list"
+                    | "peer_sftp_download"
+                    | "peer_sftp_upload"
+                    | "peer_ssh_exec"
+            ) {
+                let props = tool["inputSchema"]["properties"].as_object().unwrap();
+                for forbidden in ["password", "passphrase", "privateKey", "private_key"] {
+                    assert!(
+                        !props.contains_key(forbidden),
+                        "SSH/SFTP tool '{name}' must not accept '{forbidden}' in MCP args"
+                    );
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn classify_session_error_detects_unsupported_terminal_immediately() {
+        let ev = SessionErrorEvent {
+            msgtype: "error".to_string(),
+            title: "Remote terminal not supported".to_string(),
+            text: "Remote terminal is not supported by the remote side. Please upgrade to version 1.4.1 or higher.".to_string(),
+        };
+        assert!(matches!(
+            classify_session_error(&ev),
+            Some(SessionWaitOutcome::Unsupported(_))
+        ));
     }
 
     #[test]
@@ -4547,6 +4922,19 @@ mod file_transfer_tests {
         assert_eq!(resolve_rename_target("/var/data/a.txt", "b.txt"), "/var/data/b.txt");
         assert_eq!(resolve_rename_target("/var/data/a.txt", "/tmp/b.txt"), "/tmp/b.txt");
     }
+}
+
+fn optional_port_u16(args: &Map<String, Value>, key: &str) -> Result<Option<u16>, ProtocolError> {
+    let Some(port) = optional_u32(args, key)? else {
+        return Ok(None);
+    };
+    if !(1..=65535).contains(&port) {
+        return Err(ProtocolError::new(
+            -32602,
+            format!("'{key}' must be between 1 and 65535"),
+        ));
+    }
+    Ok(Some(port as u16))
 }
 
 fn required_port(args: &Map<String, Value>, key: &str) -> Result<i32, ProtocolError> {
@@ -4715,6 +5103,91 @@ pub fn record_port_forward_error(peer_id: &str, local_port: i32, error: &str) {
             state: PortForwardRuntimeState::Error(error.to_string()),
         },
     );
+}
+
+pub fn record_port_forward_conn_error(peer_id: &str, local_port: i32, error: &str) {
+    let cache = PORT_FORWARD_CONN_ERRORS.get_or_init(|| Mutex::new(HashMap::new()));
+    lock_or_recover(cache).insert((peer_id.to_string(), local_port), error.to_string());
+}
+
+pub(crate) fn take_port_forward_conn_error_for_tunnel(
+    peer_id: &str,
+    local_port: i32,
+) -> Option<String> {
+    PORT_FORWARD_CONN_ERRORS
+        .get()
+        .and_then(|cache| lock_or_recover(cache).remove(&(peer_id.to_string(), local_port)))
+}
+
+pub(crate) fn ensure_headless_port_forward_session_for_tunnel(
+    peer_id: &str,
+) -> Result<SessionID, String> {
+    if let Some(snapshot) = latest_port_forward_session(peer_id) {
+        return Ok(snapshot.session_id);
+    }
+    start_headless_session(peer_id, ConnType::PORT_FORWARD)
+}
+
+pub(crate) fn is_port_forward_listening_for_tunnel(
+    peer_id: &str,
+    session_id: SessionID,
+    local_port: i32,
+) -> bool {
+    if flutter::sessions::get_session_by_session_id(&session_id).is_none() {
+        return false;
+    }
+    get_port_forward_state(peer_id, local_port)
+        .map(|entry| entry.state == PortForwardRuntimeState::Listening)
+        .unwrap_or(false)
+}
+
+pub(crate) fn add_port_forward_for_tunnel(
+    session_id: SessionID,
+    peer_id: &str,
+    local_port: i32,
+    remote_host: &str,
+    remote_port: i32,
+) -> Result<(), String> {
+    let before_seq = get_port_forward_state(peer_id, local_port)
+        .map(|entry| entry.seq)
+        .unwrap_or(0);
+    flutter_ffi::session_add_port_forward(
+        session_id,
+        local_port,
+        remote_host.to_string(),
+        remote_port,
+    );
+    let state = wait_for_port_forward_state_after(
+        peer_id,
+        local_port,
+        before_seq,
+        Duration::from_secs(5),
+    );
+    match state.as_ref().map(|entry| &entry.state) {
+        Some(PortForwardRuntimeState::Listening) => Ok(()),
+        Some(PortForwardRuntimeState::Error(err)) => {
+            flutter_ffi::session_remove_port_forward(session_id, local_port);
+            Err(format!("listener bind error on 127.0.0.1:{local_port}: {err}"))
+        }
+        Some(PortForwardRuntimeState::Stopped) | None => {
+            flutter_ffi::session_remove_port_forward(session_id, local_port);
+            Err(format!(
+                "timed out waiting for RustDesk port-forward listener on 127.0.0.1:{local_port}"
+            ))
+        }
+    }
+}
+
+pub(crate) fn remove_port_forward_for_tunnel(session_id: SessionID, local_port: u16) {
+    if flutter::sessions::get_session_by_session_id(&session_id).is_none() {
+        return;
+    }
+    flutter_ffi::session_remove_port_forward(session_id, local_port as i32);
+    if let Some(snapshot) = session_snapshot(session_id) {
+        if snapshot.headless && session_port_forwards(session_id).is_empty() {
+            flutter_ffi::session_close(session_id);
+        }
+    }
 }
 
 fn get_port_forward_state(peer_id: &str, local_port: i32) -> Option<PortForwardRuntimeEntry> {

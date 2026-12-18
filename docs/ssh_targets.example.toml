@@ -1,0 +1,29 @@
+# RustDeskMCP Cross-Tunnel SSH/SFTP Targets Configuration Template
+#
+# Copy this file to:
+#   Windows: %APPDATA%\RustDeskMCP\config\ssh_targets.toml
+#   macOS:   ~/Library/Preferences/RustDeskMCP/ssh_targets.toml
+#   Linux:   ~/.config/RustDeskMCP/ssh_targets.toml
+#
+# Restrict Windows file permissions to current user only:
+#   icacls "%APPDATA%\RustDeskMCP\config\ssh_targets.toml" /inheritance:r /grant:r "%USERNAME%:(R,W)"
+#
+# NEVER commit real passwords, passphrases, or private keys to Git.
+
+[[targets]]
+alias = "wanzai-pay"
+peer_id = "10654864"
+remote_host = "192.168.1.39"
+remote_port = 22
+username = "root"
+# Preferred: SSH private key on your local workstation (jump host never sees the key)
+private_key_path = "C:\\Users\\conch\\.ssh\\id_ed25519"
+passphrase = ""
+# Fallback when key auth is not yet deployed on the hospital Linux server:
+password = ""
+# Optional: pre-pin SHA-256 host key fingerprint (`ssh-keygen -lf /etc/ssh/ssh_host_ed25519_key.pub`)
+# Leave empty with tofu = true to auto-pin on first connect into ssh_known_hosts.toml.
+host_key_sha256 = ""
+tofu = true
+connect_timeout_secs = 20
+note = "万载诚济医院内网支付/体检服务器（经 10654864 跳板隧道直连）"

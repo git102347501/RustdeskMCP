@@ -98,8 +98,27 @@ pub async fn listen(
                     Ok(ConnectResult::Closed) => {
                         break;
                     }
-                    Ok(ConnectResult::Rejected) => {}
+                    Ok(ConnectResult::Rejected) => {
+                        #[cfg(all(
+                            feature = "flutter",
+                            not(any(target_os = "android", target_os = "ios"))
+                        ))]
+                        crate::agent_bridge::record_port_forward_conn_error(
+                            &id,
+                            port,
+                            "port forward connection rejected by peer (check RustDesk password or peer permission)",
+                        );
+                    }
                     Err(err) => {
+                        #[cfg(all(
+                            feature = "flutter",
+                            not(any(target_os = "android", target_os = "ios"))
+                        ))]
+                        crate::agent_bridge::record_port_forward_conn_error(
+                            &id,
+                            port,
+                            &err.to_string(),
+                        );
                         interface.on_establish_connection_error(err.to_string());
                     }
                 }

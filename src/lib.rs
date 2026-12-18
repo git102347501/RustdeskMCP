@@ -36,6 +36,11 @@ pub use version::*;
     not(any(target_os = "android", target_os = "ios"))
 ))]
 pub mod agent_bridge;
+#[cfg(all(
+    feature = "flutter",
+    not(any(target_os = "android", target_os = "ios"))
+))]
+pub mod ssh_tunnel;
 #[cfg(any(target_os = "android", target_os = "ios", feature = "flutter"))]
 mod bridge_generated;
 #[cfg(any(target_os = "android", target_os = "ios", feature = "flutter"))]
