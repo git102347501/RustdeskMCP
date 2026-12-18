@@ -91,6 +91,8 @@ static PORT_FORWARD_STATES: OnceLock<Mutex<HashMap<(String, i32), PortForwardRun
     OnceLock::new();
 static PORT_FORWARD_CONN_ERRORS: OnceLock<Mutex<HashMap<(String, i32), String>>> =
     OnceLock::new();
+static TUNNEL_OWNED_PF_SESSIONS: OnceLock<Mutex<HashSet<SessionID>>> = OnceLock::new();
+static SESSION_ERROR_SEQ: AtomicU64 = AtomicU64::new(1);
 static SESSION_LAST_ERROR: OnceLock<Mutex<HashMap<SessionID, SessionErrorEvent>>> =
     OnceLock::new();
 static REMOTE_CLIPBOARD_CACHE: OnceLock<Mutex<HashMap<String, CachedClipboard>>> = OnceLock::new();
@@ -1551,11 +1553,14 @@ fn open_terminal_session(
     let rows = rows.max(10);
     let cols = cols.max(20);
 
-    // Reuse an already-connected terminal session for this peer if available.
+    // P2-7: Reuse an already-connected terminal session matching the requested headless mode,
+    // and ensure terminal 1 is explicitly opened with the requested dimensions.
     if let Some(snapshot) = latest_terminal_session(peer_id) {
-        if snapshot.peer_ready {
+        if snapshot.peer_ready && snapshot.headless == headless {
             let session_handle =
                 new_session_handle(peer_id, ConnType::TERMINAL, Some(snapshot.session_id));
+            clear_terminal_output(snapshot.session_id, terminal_id);
+            flutter_ffi::session_open_terminal(snapshot.session_id, terminal_id, rows, cols);
             return Ok(json!({
                 "success": true,
                 "session": session_handle,
@@ -1577,6 +1582,7 @@ fn open_terminal_session(
     let mut last_error: Option<String> = None;
 
     for attempt in 0..max_attempts {
+        let before_err_seq = current_session_error_seq();
         let snapshot = if headless {
             let session_id = start_headless_session(peer_id, ConnType::TERMINAL)?;
             session_snapshot(session_id).ok_or_else(|| {
@@ -1606,7 +1612,7 @@ fn open_terminal_session(
             SESSION_READY_TIMEOUT
         };
 
-        match wait_for_session_ready_outcome(snapshot.session_id, ready_timeout) {
+        match wait_for_session_ready_outcome(snapshot.session_id, before_err_seq, ready_timeout) {
             SessionWaitOutcome::Ready => {
                 let session_handle =
                     new_session_handle(peer_id, ConnType::TERMINAL, Some(snapshot.session_id));
@@ -2270,9 +2276,14 @@ fn wait_for_terminal_session(
 
 #[derive(Debug, Clone)]
 struct SessionErrorEvent {
+    seq: u64,
     msgtype: String,
     title: String,
     text: String,
+}
+
+fn current_session_error_seq() -> u64 {
+    SESSION_ERROR_SEQ.load(Ordering::Relaxed)
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -2302,7 +2313,8 @@ fn classify_session_error(event: &SessionErrorEvent) -> Option<SessionWaitOutcom
         return Some(SessionWaitOutcome::Unsupported(combined));
     }
     if msgtype.contains("error") || msgtype == "restarting" {
-        if text.contains("wrong password") || text.contains("password") {
+        // Only ignore interactive password-prompt errors; let lockout/fatal errors surface.
+        if text.contains("wrong password") && !text.contains("too many") {
             return None;
         }
         return Some(SessionWaitOutcome::Error(combined));
@@ -2314,7 +2326,9 @@ pub fn record_session_msgbox(session_ids: &[SessionID], msgtype: &str, title: &s
     if session_ids.is_empty() || !mcp_enabled() {
         return;
     }
+    let seq = SESSION_ERROR_SEQ.fetch_add(1, Ordering::Relaxed) + 1;
     let event = SessionErrorEvent {
+        seq,
         msgtype: msgtype.to_string(),
         title: title.to_string(),
         text: text.to_string(),
@@ -2335,14 +2349,21 @@ fn get_session_last_error(session_id: SessionID) -> Option<SessionErrorEvent> {
         .and_then(|cache| lock_or_recover(cache).get(&session_id).cloned())
 }
 
-fn wait_for_session_ready_outcome(session_id: SessionID, timeout: Duration) -> SessionWaitOutcome {
+fn clear_session_last_error(session_id: SessionID) {
+    if let Some(cache) = SESSION_LAST_ERROR.get() {
+        lock_or_recover(cache).remove(&session_id);
+    }
+}
+
+/// P1-8: Check readiness FIRST (and clear stale error on ready), and only honor
+/// error events recorded strictly after `before_seq`.
+fn wait_for_session_ready_outcome(
+    session_id: SessionID,
+    before_seq: u64,
+    timeout: Duration,
+) -> SessionWaitOutcome {
     let deadline = Instant::now() + timeout;
     while Instant::now() < deadline {
-        if let Some(err_event) = get_session_last_error(session_id) {
-            if let Some(outcome) = classify_session_error(&err_event) {
-                return outcome;
-            }
-        }
         if let Some(snapshot) = session_snapshot(session_id) {
             let ready = match snapshot.conn_type {
                 ConnType::DEFAULT_CONN => snapshot.width > 0 && snapshot.height > 0,
@@ -2352,21 +2373,32 @@ fn wait_for_session_ready_outcome(session_id: SessionID, timeout: Duration) -> S
                 _ => snapshot.peer_ready || (snapshot.width > 0 && snapshot.height > 0),
             };
             if ready {
+                clear_session_last_error(session_id);
                 return SessionWaitOutcome::Ready;
+            }
+        }
+        if let Some(err_event) = get_session_last_error(session_id) {
+            if err_event.seq > before_seq {
+                if let Some(outcome) = classify_session_error(&err_event) {
+                    return outcome;
+                }
             }
         }
         std::thread::sleep(Duration::from_millis(150));
     }
     if let Some(err_event) = get_session_last_error(session_id) {
-        if let Some(outcome) = classify_session_error(&err_event) {
-            return outcome;
+        if err_event.seq > before_seq {
+            if let Some(outcome) = classify_session_error(&err_event) {
+                return outcome;
+            }
         }
     }
     SessionWaitOutcome::TimedOut
 }
 
 fn wait_for_session_ready(session_id: SessionID, timeout: Duration) -> bool {
-    wait_for_session_ready_outcome(session_id, timeout) == SessionWaitOutcome::Ready
+    let before_seq = current_session_error_seq();
+    wait_for_session_ready_outcome(session_id, before_seq, timeout) == SessionWaitOutcome::Ready
 }
 
 fn wait_for_any_desktop_session(
@@ -2942,6 +2974,10 @@ pub fn purge_session_caches(session_id: SessionID) {
     if let Some(cache) = SESSION_LAST_ERROR.get() {
         lock_or_recover(cache).remove(&session_id);
     }
+    if let Some(owned) = TUNNEL_OWNED_PF_SESSIONS.get() {
+        lock_or_recover(owned).remove(&session_id);
+    }
+    crate::ssh_tunnel::purge_session_tunnels(session_id);
 }
 
 /// Drops peer-keyed MCP caches once the last session of `conn_type` for the peer is gone.
@@ -4847,6 +4883,7 @@ mod file_transfer_tests {
     #[test]
     fn classify_session_error_detects_unsupported_terminal_immediately() {
         let ev = SessionErrorEvent {
+            seq: 1,
             msgtype: "error".to_string(),
             title: "Remote terminal not supported".to_string(),
             text: "Remote terminal is not supported by the remote side. Please upgrade to version 1.4.1 or higher.".to_string(),
@@ -4854,6 +4891,16 @@ mod file_transfer_tests {
         assert!(matches!(
             classify_session_error(&ev),
             Some(SessionWaitOutcome::Unsupported(_))
+        ));
+        let lockout = SessionErrorEvent {
+            seq: 2,
+            msgtype: "error".to_string(),
+            title: "Login Error".to_string(),
+            text: "Too many wrong password attempts".to_string(),
+        };
+        assert!(matches!(
+            classify_session_error(&lockout),
+            Some(SessionWaitOutcome::Error(_))
         ));
     }
 
@@ -5122,10 +5169,23 @@ pub(crate) fn take_port_forward_conn_error_for_tunnel(
 pub(crate) fn ensure_headless_port_forward_session_for_tunnel(
     peer_id: &str,
 ) -> Result<SessionID, String> {
+    // Prefer an existing tunnel-owned headless PF session first; fall back to any live PF session.
+    if let Some(owned) = TUNNEL_OWNED_PF_SESSIONS.get() {
+        let owned = lock_or_recover(owned);
+        if let Some(snapshot) = port_forward_snapshots(peer_id)
+            .into_iter()
+            .find(|s| owned.contains(&s.session_id))
+        {
+            return Ok(snapshot.session_id);
+        }
+    }
     if let Some(snapshot) = latest_port_forward_session(peer_id) {
         return Ok(snapshot.session_id);
     }
-    start_headless_session(peer_id, ConnType::PORT_FORWARD)
+    let sid = start_headless_session(peer_id, ConnType::PORT_FORWARD)?;
+    let owned = TUNNEL_OWNED_PF_SESSIONS.get_or_init(|| Mutex::new(HashSet::new()));
+    lock_or_recover(owned).insert(sid);
+    Ok(sid)
 }
 
 pub(crate) fn is_port_forward_listening_for_tunnel(
@@ -5183,10 +5243,13 @@ pub(crate) fn remove_port_forward_for_tunnel(session_id: SessionID, local_port: 
         return;
     }
     flutter_ffi::session_remove_port_forward(session_id, local_port as i32);
-    if let Some(snapshot) = session_snapshot(session_id) {
-        if snapshot.headless && session_port_forwards(session_id).is_empty() {
-            flutter_ffi::session_close(session_id);
-        }
+    // P1-7: Only close PF sessions that were created by the tunnel pool itself (never a user's session).
+    let is_tunnel_owned = TUNNEL_OWNED_PF_SESSIONS
+        .get()
+        .map(|owned| lock_or_recover(owned).contains(&session_id))
+        .unwrap_or(false);
+    if is_tunnel_owned && session_port_forwards(session_id).is_empty() {
+        flutter_ffi::session_close(session_id);
     }
 }
 

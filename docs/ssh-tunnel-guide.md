@@ -16,9 +16,11 @@
 
 所有 MCP 工具入参均**禁止**接收明文密码或私钥（JSON Schema `additionalProperties: false` 硬拦）。凭据统一存放于本机受保护配置文件：
 
-- **Windows 路径**：`%APPDATA%\RustDeskMCP\config\ssh_targets.toml`
+- **Windows 路径**：由 `list_ssh_targets` 返回的 `configPath` 权威指定（与 `Config::file()` 同目录，通常为 `%APPDATA%\RustDeskMCP\config\ssh_targets.toml` 或 `%APPDATA%\FengChaoRemote\config\ssh_targets.toml`，以 `list_ssh_targets` 实报为准）
 - **模板文件**：见 [ssh_targets.example.toml](ssh_targets.example.toml)
-- **HostKey 指纹固化文件**：同目录自动生成 `ssh_known_hosts.toml`（支持手动 `host_key_sha256` 预置或首次连接 TOFU 固化，指纹变化时立即拒绝防 MITM）
+- **HostKey 指纹固化文件**：同目录自动原子写入 `ssh_known_hosts.toml`（支持手动 `host_key_sha256` 预置或首次连接 TOFU 固化，文件损坏或指纹变化时均硬拒绝防 MITM）
+- **本地路径边界**：`peer_sftp_upload` / `peer_sftp_download` 硬禁止读写 RustDeskMCP 配置目录、`~/.ssh` 及 Windows Startup 目录，防止凭据外泄或指纹篡改
+- **只读最小权限建议**：除内置 `mode="readonly"` 白名单护栏外，强烈建议在医院 Linux 上为只读排查配置独立的非 root 只读账号（无 sudo 权限），把生产写操作隔离给显式授权的 `mode="ops"` 账号
 
 ### 权限收紧（Windows）
 
